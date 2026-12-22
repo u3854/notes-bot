@@ -65,6 +65,26 @@ class TodoRepository:
             )
             return self._get_todo_by_id(conn, todo_id)
 
+    def find_exact_open_todo(self, title: str, shelf: str | None = None) -> TodoRecord | None:
+        norm_title = " ".join(title.strip().lower().split())
+        with self.db.connection() as conn:
+            shelf_id, _ = self._resolve_optional_shelf(conn, shelf)
+            if shelf_id is None:
+                rows = conn.execute(
+                    "SELECT id, title FROM todos "
+                    "WHERE shelf_id IS NULL AND status = 'open' AND deleted_at IS NULL"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, title FROM todos "
+                    "WHERE shelf_id = ? AND status = 'open' AND deleted_at IS NULL",
+                    (shelf_id,),
+                ).fetchall()
+            for row in rows:
+                if " ".join(row["title"].strip().lower().split()) == norm_title:
+                    return self._get_todo_by_id(conn, row["id"])
+            return None
+
     def get_todo(self, pointer_or_id: str) -> TodoRecord:
         with self.db.connection() as conn:
             resolved = resolve_pointer(conn, pointer_or_id, ("todo",))

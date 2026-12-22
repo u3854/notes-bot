@@ -15,7 +15,7 @@ from notes_core.models import (
     new_id,
     utc_now_iso,
 )
-from notes_core.pointers import make_unique_pointer, record_alias, resolve_pointer
+from notes_core.pointers import make_unique_pointer, record_alias, resolve_pointer, slugify
 
 
 class LibraryError(ValueError):
@@ -309,6 +309,36 @@ class LibraryRepository:
             if not resolved:
                 raise NotFoundError(f"Page not found: {pointer_or_id}")
             return self._get_page_by_id(conn, resolved.entity_id)
+
+    def find_duplicate_page(
+        self, shelf: str, title: str, body: str
+    ) -> tuple[PageRecord | None, bool]:
+        """Return (existing_page, is_exact_match) for normalized content or slug collisions."""
+        norm_title = " ".join(title.strip().lower().split())
+        norm_body = body.strip()
+        target_slug = slugify(title)
+        with self.db.connection() as conn:
+            try:
+                shelf_rec = self._resolve_shelf(conn, shelf)
+            except NotFoundError:
+                return None, False
+            rows = conn.execute(
+                "SELECT id, slug, title, body FROM pages "
+                "WHERE shelf_id = ? AND deleted_at IS NULL",
+                (shelf_rec.id,),
+            ).fetchall()
+            near_match_id: str | None = None
+            for row in rows:
+                row_norm_title = " ".join(row["title"].strip().lower().split())
+                row_norm_body = row["body"].strip()
+                same_name = row_norm_title == norm_title or row["slug"] == target_slug
+                if same_name and row_norm_body == norm_body:
+                    return self._get_page_by_id(conn, row["id"]), True
+                if same_name and near_match_id is None:
+                    near_match_id = row["id"]
+            if near_match_id is not None:
+                return self._get_page_by_id(conn, near_match_id), False
+            return None, False
 
     def list_pages(self, shelf: str | None = None, tag: str | None = None) -> list[PageRecord]:
         with self.db.connection() as conn:

@@ -45,6 +45,10 @@ Renames and moves preserve integrity via a `pointer_aliases` table mapping old p
   - `suggest_new_book`
   - `suggest_new_shelf`
 - Disabled suggestion types are enforced both in the system prompt and **structurally** by removing them from the dynamic JSON response schema enum (plus server-side validation defense-in-depth).
+- Library writes (`Pages` and `Books`) route through the **`UpsertAgent` sub-agent** (search-before-write):
+  - Pre-searches closely related items on the same Shelf before deciding (`create_new`, `update_existing`, `ask_user`, `noop`).
+  - Controlled by `upsert.auto_update_existing` (default `false` — conservative: asks user before updating overlapping items; set `true` for autonomous updates).
+  - See [architecture.md](architecture.md) for the full flow and agent breakdown.
 
 ## 5. Retrieval
 Hybrid retrieval across persisted entities combining:

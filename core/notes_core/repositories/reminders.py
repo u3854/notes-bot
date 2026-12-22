@@ -71,6 +71,20 @@ class ReminderRepository:
             self._replace_targets(conn, rem_id, targets or [])
             return self._get_reminder_by_id(conn, rem_id)
 
+    def find_exact_active_reminder(self, message: str, trigger_at: str) -> ReminderRecord | None:
+        norm_msg = " ".join(message.strip().lower().split())
+        trig_iso = format_iso_utc(parse_iso_utc(trigger_at))
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                "SELECT id, message FROM reminders "
+                "WHERE trigger_at = ? AND status = 'active' AND deleted_at IS NULL",
+                (trig_iso,),
+            ).fetchall()
+            for row in rows:
+                if " ".join(row["message"].strip().lower().split()) == norm_msg:
+                    return self._get_reminder_by_id(conn, row["id"])
+            return None
+
     def get_reminder(self, pointer_or_id: str) -> ReminderRecord:
         with self.db.connection() as conn:
             resolved = resolve_pointer(conn, pointer_or_id, ("rem",))

@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import ast
 import operator
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from notes_core.models import RecurrenceRule
 from notes_core.service import NotesService
+
+if TYPE_CHECKING:
+    from notes_core.agent.upsert_agent import UpsertAgent
 
 _BIN_OPS: dict[type[ast.operator], Any] = {
     ast.Add: operator.add,
@@ -103,15 +106,39 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         {"shelf": {"type": "string"}},
     ),
     _fn(
-        "save_page",
-        "Create an atomic Page inside an existing Shelf (ONLY when user explicitly asked to save).",
+        "upsert_page",
+        "Save or update an atomic Page via UpsertAgent (searches closely related pages first). "
+        "ONLY call when user explicitly asked to save/remember a note.",
         {
             "shelf": {"type": "string"},
             "title": {"type": "string"},
             "body": {"type": "string"},
             "tags": {"type": "array", "items": {"type": "string"}},
+            "target_pointer": {
+                "type": "string",
+                "description": "Optional explicit existing page pointer to update directly.",
+            },
+            "allow_duplicate": {
+                "type": "boolean",
+                "default": False,
+                "description": "Set true ONLY after user confirms saving a new copy.",
+            },
         },
         required=["shelf", "title", "body"],
+    ),
+    _fn(
+        "upsert_book",
+        "Create or update a curated Book via UpsertAgent (searches closely related books first). "
+        "ONLY call when user explicitly asked to create/update a book.",
+        {
+            "shelf": {"type": "string"},
+            "title": {"type": "string"},
+            "description": {"type": "string"},
+            "initial_pages": {"type": "array", "items": {"type": "string"}},
+            "allow_cross_shelf": {"type": "boolean", "default": False},
+            "allow_duplicate": {"type": "boolean", "default": False},
+        },
+        required=["shelf", "title"],
     ),
     _fn(
         "update_page",
@@ -137,7 +164,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     ),
     _fn(
         "create_event",
-        "Create a Calendar event (no built-in reminder; schedule reminders separately).",
+        "Create a Calendar event (no built-in reminder). ONLY call when user explicitly asks "
+        "to add/schedule a calendar event.",
         {
             "title": {"type": "string"},
             "start_at": {"type": "string", "description": "ISO-8601 timestamp."},
@@ -176,7 +204,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     ),
     _fn(
         "create_todo",
-        "Create a To-do item (4th core entity type).",
+        "Create a To-do task. ONLY call when user explicitly asks to add a to-do or task; "
+        "do NOT call for ordinary notes/commands.",
         {
             "title": {"type": "string"},
             "notes": {"type": "string"},
@@ -208,7 +237,9 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     ),
     _fn(
         "create_reminder",
-        "Create an independent Reminder pointing to 0 or more entity pointers.",
+        "Create an independent Reminder pointing to 0 or more entity pointers. ONLY call when "
+        "user explicitly asks to be reminded at a specific time/date; NEVER call when merely "
+        "saving a note.",
         {
             "message": {"type": "string"},
             "trigger_at": {"type": "string", "description": "ISO-8601 UTC trigger time."},
@@ -245,17 +276,47 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
 
 
 class ToolDispatcher:
-    """Executes allow-listed agent tools directly against NotesService."""
+    """Executes allow-listed agent tools directly against NotesService and sub-agents."""
 
-    def __init__(self, service: NotesService) -> None:
+    def __init__(self, service: NotesService, upsert_agent: UpsertAgent | None = None) -> None:
         self.service = service
+        self.upsert_agent = upsert_agent
+
+    async def adispatch(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Async dispatch supporting sub-agent tools (`upsert_page`, `upsert_book`)."""
+        if self.upsert_agent is not None:
+            try:
+                if name == "upsert_page":
+                    return await self.upsert_agent.upsert_page(
+                        shelf=args["shelf"],
+                        title=args["title"],
+                        body=args["body"],
+                        tags=args.get("tags"),
+                        target_pointer=args.get("target_pointer"),
+                        allow_duplicate=bool(args.get("allow_duplicate", False)),
+                    )
+                if name == "upsert_book":
+                    return await self.upsert_agent.upsert_book(
+                        shelf=args["shelf"],
+                        title=args["title"],
+                        description=args.get("description", ""),
+                        initial_pages=args.get("initial_pages"),
+                        allow_cross_shelf=bool(args.get("allow_cross_shelf", False)),
+                        allow_duplicate=bool(args.get("allow_duplicate", False)),
+                    )
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+        return self.dispatch(name, args)
 
     def dispatch(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         try:
             handler = getattr(self, f"_tool_{name}", None)
             if handler is None:
-                return {"error": f"Tool not allowed or unknown: {name}"}
-            return {"ok": True, "result": handler(args)}
+                return {"ok": False, "error": f"Tool not allowed or unknown: {name}"}
+            res = handler(args)
+            if isinstance(res, dict) and "__tool_response__" in res:
+                return res["__tool_response__"]
+            return {"ok": True, "result": res}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -280,7 +341,49 @@ class ToolDispatcher:
     def _tool_list_books(self, args: dict[str, Any]) -> list[dict[str, Any]]:
         return [b.model_dump() for b in self.service.library.list_books(shelf=args.get("shelf"))]
 
+    def _tool_upsert_page(self, args: dict[str, Any]) -> dict[str, Any]:
+        return self._tool_save_page(args)
+
+    def _tool_upsert_book(self, args: dict[str, Any]) -> dict[str, Any]:
+        book = self.service.create_book(
+            shelf=args["shelf"],
+            title=args["title"],
+            description=args.get("description", ""),
+            created_by="agent_approved",
+            initial_pages=args.get("initial_pages"),
+            allow_cross_shelf=bool(args.get("allow_cross_shelf", False)),
+        )
+        return book.model_dump()
+
     def _tool_save_page(self, args: dict[str, Any]) -> dict[str, Any]:
+        allow_dup = bool(args.get("allow_duplicate", False))
+        existing, is_exact = self.service.library.find_duplicate_page(
+            args["shelf"], args["title"], args["body"]
+        )
+        if existing is not None:
+            if is_exact:
+                return {
+                    "__tool_response__": {
+                        "ok": True,
+                        "already_existed": True,
+                        "result": existing.model_dump(),
+                    }
+                }
+            if not allow_dup:
+                return {
+                    "__tool_response__": {
+                        "ok": False,
+                        "conflict": True,
+                        "existing_pointer": existing.pointer,
+                        "existing_title": existing.title,
+                        "existing_body": existing.body,
+                        "error": (
+                            f"A page named '{existing.title}' already exists at "
+                            f"{existing.pointer} with different content. Ask the user whether to "
+                            "update it or save a new copy."
+                        ),
+                    }
+                }
         page = self.service.create_page(
             shelf=args["shelf"],
             title=args["title"],
@@ -309,6 +412,15 @@ class ToolDispatcher:
         return book.model_dump()
 
     def _tool_create_event(self, args: dict[str, Any]) -> dict[str, Any]:
+        existing = self.service.calendar.find_exact_event(args["title"], args["start_at"])
+        if existing is not None:
+            return {
+                "__tool_response__": {
+                    "ok": True,
+                    "already_existed": True,
+                    "result": existing.model_dump(),
+                }
+            }
         rec = RecurrenceRule.model_validate(args["recurrence"]) if args.get("recurrence") else None
         event = self.service.create_event(
             title=args["title"],
@@ -343,6 +455,15 @@ class ToolDispatcher:
         return occ.model_dump()
 
     def _tool_create_todo(self, args: dict[str, Any]) -> dict[str, Any]:
+        existing = self.service.todos.find_exact_open_todo(args["title"], shelf=args.get("shelf"))
+        if existing is not None:
+            return {
+                "__tool_response__": {
+                    "ok": True,
+                    "already_existed": True,
+                    "result": existing.model_dump(),
+                }
+            }
         todo = self.service.create_todo(
             title=args["title"],
             notes=args.get("notes", ""),
@@ -369,6 +490,17 @@ class ToolDispatcher:
         return todo.model_dump()
 
     def _tool_create_reminder(self, args: dict[str, Any]) -> dict[str, Any]:
+        existing = self.service.reminders.find_exact_active_reminder(
+            args["message"], args["trigger_at"]
+        )
+        if existing is not None:
+            return {
+                "__tool_response__": {
+                    "ok": True,
+                    "already_existed": True,
+                    "result": existing.model_dump(),
+                }
+            }
         rec = RecurrenceRule.model_validate(args["recurrence"]) if args.get("recurrence") else None
         rem = self.service.create_reminder(
             message=args["message"],

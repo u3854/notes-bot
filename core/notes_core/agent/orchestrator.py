@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections import deque
 from typing import Any
 
@@ -10,51 +11,46 @@ from pydantic import ValidationError
 
 from notes_core.agent.providers import LLMProvider, build_llm_provider
 from notes_core.agent.schemas import (
+    AgentPrompt,
     AgentResponse,
+    OutputItem,
+    PromptOption,
     build_response_schema,
     enforce_suggestion_toggles,
     get_allowed_prompt_kinds,
 )
 from notes_core.agent.tools import TOOL_DEFINITIONS, ToolDispatcher
+from notes_core.agent.upsert_agent import UpsertAgent
 from notes_core.config import SuggestionToggles
+from notes_core.models import utc_now_iso
 from notes_core.service import NotesService
 
+logger = logging.getLogger(__name__)
 MAX_TOOL_ITERATIONS = 5
 
 
 def build_system_prompt(shelves: list[str], toggles: SuggestionToggles) -> str:
     allowed_kinds = ", ".join(get_allowed_prompt_kinds(toggles))
-    disabled: list[str] = []
-    if not toggles.suggest_save_note:
-        disabled.append("suggest_save_note")
-    if not toggles.suggest_new_book:
-        disabled.append("suggest_new_book")
-    if not toggles.suggest_new_shelf:
-        disabled.append("suggest_new_shelf")
-    disabled_note = (
-        f"Disabled suggestion kinds (NEVER emit): {', '.join(disabled)}."
-        if disabled
-        else "All proactive suggestion kinds are enabled."
-    )
-    shelf_list = ", ".join(shelves) if shelves else "(none yet)"
+    shelf_list = ", ".join(shelves) if shelves else "(none)"
 
     return (
-        "You are notes-bot, a concise user-driven personal notekeeper — NOT a chatbot.\n"
-        "You manage four primitives addressed by readable pointers:\n"
-        "- Library: shelf:<slug> (IMMUTABLE to you), book:<shelf>/<slug>, page:<shelf>/<slug>\n"
-        "- Calendar: event:<YYYY-MM-DD>/<slug> (NO built-in reminders)\n"
-        "- To-dos: todo:<scope>/<slug>\n"
-        "- Reminders: rem:<YYYY-MM-DD>/<slug> (independent, can target 0..N pointers)\n\n"
-        f"Current shelves: {shelf_list}\n"
-        "Rules:\n"
-        "1. Only save a Page when the user explicitly instructs you (e.g. 'remember this').\n"
-        "2. Never invent or silently create Shelves — shelves are immutable to you.\n"
-        "3. Never persist mundane conversation.\n"
-        "4. Always include readable pointers inside `output` cards for stored items.\n"
-        "5. Keep `response` short and direct in plain English.\n"
-        f"6. Allowed prompt.kind values: {allowed_kinds}.\n"
-        f"7. {disabled_note}\n"
-        "Return ONLY valid JSON matching the required response schema."
+        f"You are notes-bot (UTC {utc_now_iso()}), a concise user-driven notekeeper.\n"
+        f"Shelves (immutable): {shelf_list}\n"
+        "Entities: shelf:<slug>, book:<shelf>/<slug>, page:<shelf>/<slug>, "
+        "event:<YYYY-MM-DD>/<slug> (no reminders), todo:<scope>/<slug>, "
+        "rem:<YYYY-MM-DD>/<slug>.\n"
+        "Strict rules:\n"
+        "- Do ONLY what was asked; stop after it succeeds.\n"
+        "- ONLY call upsert_page/upsert_book/create_todo/create_reminder/create_event "
+        "when explicitly asked.\n"
+        "- Never invent extra reference notes, create shelves, use a todo as a workaround, "
+        "or persist casual chat.\n"
+        "- Put ALL retrieved/created content in `output` cards with exact pointers.\n"
+        "- Keep `response` to a tiny status phrase (≤8 words, e.g. 'Saved.', 'Found 1 note.'). "
+        "Never repeat note bodies/commands in `response`.\n"
+        "- Set `prompt` to null unless a user choice is needed.\n"
+        f"- Allowed prompt.kind: {allowed_kinds}.\n"
+        "Respond strictly with JSON matching the schema."
     )
 
 
@@ -66,11 +62,12 @@ class AgentOrchestrator:
         service: NotesService,
         *,
         provider: LLMProvider | None = None,
-        max_ephemeral_turns: int = 6,
+        max_ephemeral_turns: int = 2,
     ) -> None:
         self.service = service
         self._explicit_provider = provider
-        self.dispatcher = ToolDispatcher(service)
+        self.upsert_agent = UpsertAgent(service, provider_getter=self._get_provider)
+        self.dispatcher = ToolDispatcher(service, upsert_agent=self.upsert_agent)
         self._history: deque[dict[str, str]] = deque(maxlen=max_ephemeral_turns * 2)
 
     def clear_ephemeral_history(self) -> None:
@@ -95,11 +92,14 @@ class AgentOrchestrator:
         ]
 
         final_content: str | None = None
+        turn_tool_results: list[dict[str, Any]] = []
         for _ in range(MAX_TOOL_ITERATIONS):
+            # Never combine `tools` and `json_schema` in the same request —
+            # llama-server rejects requests that supply both together.
             completion = await provider.complete(
                 messages,
                 tools=TOOL_DEFINITIONS,
-                json_schema=schema,
+                json_schema=None,
             )
             if not completion.tool_calls:
                 final_content = completion.content or ""
@@ -123,7 +123,15 @@ class AgentOrchestrator:
             messages.append(assistant_tool_msg)
 
             for tc in completion.tool_calls:
-                tool_result = self.dispatcher.dispatch(tc.name, tc.arguments)
+                logger.info("Agent tool call: %s(%s)", tc.name, tc.arguments)
+                tool_result = await self.dispatcher.adispatch(tc.name, tc.arguments)
+                logger.info(
+                    "Agent tool result: %s -> ok=%s action=%s",
+                    tc.name,
+                    tool_result.get("ok"),
+                    tool_result.get("action"),
+                )
+                turn_tool_results.append({"tool": tc.name, "output": tool_result})
                 messages.append(
                     {
                         "role": "tool",
@@ -131,21 +139,50 @@ class AgentOrchestrator:
                         "content": json.dumps(tool_result),
                     }
                 )
-        else:
-            # Final wrap-up without tools if tool loop hit iteration cap
-            completion = await provider.complete(messages, tools=None, json_schema=schema)
-            final_content = completion.content or ""
 
-        parsed = _parse_agent_response(final_content or "")
+        # If the model already emitted valid schema JSON on exit, skip an extra round-trip.
+        parsed = _try_parse_agent_response(final_content) if final_content else None
+        if parsed is None:
+            # Lean formatting prompt (no redundant history or tool schemas) to fit 4K contexts.
+            format_context = {
+                "user_request": user_message,
+                "tool_results": turn_tool_results,
+                "draft_reply": final_content or "",
+                "allowed_prompt_kinds": get_allowed_prompt_kinds(toggles),
+            }
+            format_messages = [
+                {
+                    "role": "system",
+                    "content": (
+                        "Format the final answer strictly as JSON matching the schema. "
+                        "Keep `response` ultra-minimal (≤8 words, e.g. 'Saved.', 'Found 1 note.'); "
+                        "put actual content ONLY in `output` cards from tool_results. "
+                        "Set `prompt` to null unless a user decision is genuinely needed."
+                    ),
+                },
+                {"role": "user", "content": json.dumps(format_context)},
+            ]
+            completion = await provider.complete(
+                format_messages,
+                tools=None,
+                json_schema=schema,
+            )
+            parsed = _parse_agent_response(completion.content or "")
+
         enforced = enforce_suggestion_toggles(parsed, toggles)
+        enforced = _backfill_from_tool_results(enforced, turn_tool_results)
 
-        # Keep ephemeral short window only in RAM (never written to Library)
+        # Keep compact ephemeral window in RAM only (never written to Library)
+        ptrs = [item.pointer for item in enforced.output if item.pointer]
+        compact_reply = enforced.response
+        if ptrs:
+            compact_reply = f"{compact_reply} [pointers: {', '.join(ptrs)}]"
         self._history.append({"role": "user", "content": user_message})
-        self._history.append({"role": "assistant", "content": enforced.model_dump_json()})
+        self._history.append({"role": "assistant", "content": compact_reply})
         return enforced
 
 
-def _parse_agent_response(raw_text: str) -> AgentResponse:
+def _strip_code_fences(raw_text: str) -> str:
     cleaned = raw_text.strip()
     if cleaned.startswith("```"):
         lines = cleaned.splitlines()
@@ -154,12 +191,169 @@ def _parse_agent_response(raw_text: str) -> AgentResponse:
         if lines and lines[-1].strip() == "```":
             lines = lines[:-1]
         cleaned = "\n".join(lines).strip()
+    return cleaned
+
+
+def _try_parse_agent_response(raw_text: str) -> AgentResponse | None:
+    cleaned = _strip_code_fences(raw_text)
+    if not cleaned:
+        return None
     try:
         data = json.loads(cleaned)
+        if not isinstance(data, dict) or "response" not in data:
+            return None
         return AgentResponse.model_validate(data)
     except (json.JSONDecodeError, ValidationError):
-        return AgentResponse(
-            response=cleaned or "I couldn't produce a structured response.",
-            prompt=None,
-            output=[],
+        return None
+
+
+def _parse_agent_response(raw_text: str) -> AgentResponse:
+    parsed = _try_parse_agent_response(raw_text)
+    if parsed is not None:
+        return parsed
+    cleaned = _strip_code_fences(raw_text)
+    fallback = cleaned or "Done."
+    if len(fallback) > 120:
+        fallback = fallback[:117].rstrip() + "..."
+    return AgentResponse(
+        response=fallback,
+        prompt=None,
+        output=[],
+    )
+
+
+def _backfill_from_tool_results(
+    resp: AgentResponse,
+    turn_tool_results: list[dict[str, Any]],
+) -> AgentResponse:
+    """Deterministically attach structured cards/conflict prompts from tool results."""
+    existing_pointers = {item.pointer for item in resp.output if item.pointer}
+    has_calc = any(item.kind == "calculation_result" for item in resp.output)
+    additions: list[OutputItem] = []
+    prompt = resp.prompt
+
+    for entry in turn_tool_results:
+        tool_name = entry.get("tool", "")
+        payload = entry.get("output") or {}
+
+        if payload.get("conflict") and prompt is None:
+            entity_kind = payload.get("entity_kind", "page")
+            existing_ptr = payload.get("existing_pointer")
+            existing_title = payload.get(
+                "existing_title", existing_ptr or f"existing {entity_kind}"
+            )
+            update_label = "Link to existing" if entity_kind == "book" else "Update existing"
+            new_label = "Create new book" if entity_kind == "book" else "Save new copy"
+            prompt = AgentPrompt(
+                kind="confirm_action",
+                message=payload.get("error")
+                or (
+                    f"'{existing_title}' already exists at {existing_ptr}. "
+                    f"{update_label} or {new_label.lower()}?"
+                ),
+                options=[
+                    PromptOption(id="update", label=update_label),
+                    PromptOption(id="save_copy", label=new_label),
+                    PromptOption(id="cancel", label="Cancel"),
+                ],
+                payload={
+                    "entity_kind": entity_kind,
+                    "existing_pointer": existing_ptr,
+                    "related_pointers": payload.get("related_pointers") or [existing_ptr],
+                    "candidate": payload.get("candidate") or {},
+                },
+            )
+            continue
+
+        if not payload.get("ok"):
+            continue
+        result = payload.get("result")
+        if not isinstance(result, dict):
+            continue
+
+        if tool_name == "calculate" and not has_calc:
+            additions.append(
+                OutputItem(
+                    kind="calculation_result",
+                    title=str(result.get("expression", "Calculation")),
+                    body=str(result.get("value", "")),
+                )
+            )
+            has_calc = True
+            continue
+
+        ptr = result.get("pointer")
+        if not isinstance(ptr, str) or ptr in existing_pointers:
+            continue
+
+        card = _entity_dict_to_card(result, already_existed=bool(payload.get("already_existed")))
+        if card is not None:
+            additions.append(card)
+            existing_pointers.add(ptr)
+
+    if not additions and prompt is resp.prompt:
+        return resp
+    return resp.model_copy(
+        update={
+            "output": [*resp.output, *additions],
+            "prompt": prompt,
+        }
+    )
+
+
+def _entity_dict_to_card(
+    data: dict[str, Any], *, already_existed: bool = False
+) -> OutputItem | None:
+    ptr = data.get("pointer")
+    if not isinstance(ptr, str):
+        return None
+    meta: dict[str, Any] = {"already_existed": True} if already_existed else {}
+    if ptr.startswith("page:"):
+        return OutputItem(
+            kind="page_card",
+            pointer=ptr,
+            title=str(data.get("title", ptr)),
+            body=str(data.get("body", "")),
+            meta=meta,
         )
+    if ptr.startswith("book:"):
+        return OutputItem(
+            kind="book_card",
+            pointer=ptr,
+            title=str(data.get("title", ptr)),
+            body=str(data.get("description", "")),
+            meta=meta,
+        )
+    if ptr.startswith("event:"):
+        meta["start_at"] = data.get("start_at")
+        return OutputItem(
+            kind="event_card",
+            pointer=ptr,
+            title=str(data.get("title", ptr)),
+            body=str(data.get("description", "")),
+            meta=meta,
+        )
+    if ptr.startswith("todo:"):
+        meta["status"] = data.get("status")
+        if data.get("due_at"):
+            meta["due_at"] = data["due_at"]
+        return OutputItem(
+            kind="todo_card",
+            pointer=ptr,
+            title=str(data.get("title", ptr)),
+            body=str(data.get("notes", "")),
+            meta=meta,
+        )
+    if ptr.startswith("rem:"):
+        meta["trigger_at"] = data.get("trigger_at")
+        meta["targets"] = [
+            t.get("pointer") for t in data.get("targets") or [] if isinstance(t, dict)
+        ]
+        return OutputItem(
+            kind="reminder_card",
+            pointer=ptr,
+            title=str(data.get("message", ptr)),
+            body=str(data.get("trigger_at", "")),
+            meta=meta,
+        )
+    return None

@@ -36,7 +36,7 @@ class LLMConfig(BaseModel):
 
     provider: Literal["openai_compatible", "mock"] = "openai_compatible"
     base_url: str = Field(
-        default="http://127.0.0.1:8080/v1",
+        default="http://127.0.0.1:9931/v1",
         description="Base URL for llama-server or any OpenAI-compatible API.",
     )
     api_key: str = Field(
@@ -44,9 +44,30 @@ class LLMConfig(BaseModel):
         description="API key (unused by default llama-server; required for cloud APIs).",
     )
     model: str = Field(default="local-model", description="Model identifier sent to the API.")
-    timeout_seconds: float = 60.0
+    timeout_seconds: float = 180.0
     max_tokens: int = 1024
-    temperature: float = 0.2
+    # Gemma 4 recommended sampling defaults
+    temperature: float = 1.0
+    top_p: float | None = 0.95
+    top_k: int | None = Field(
+        default=64,
+        description="Top-k sampling (Gemma 4 / llama-server default: 64; set null for cloud APIs).",
+    )
+    reasoning_effort: Literal["none", "low", "medium", "high"] | None = Field(
+        default="none",
+        description="Reasoning effort for Gemma 4 / llama-server ('none' disables thinking for "
+        "fast 4K-context turns; set 'low'|'medium'|'high' to enable thinking).",
+    )
+    reasoning_budget: int | None = Field(
+        default=512,
+        ge=0,
+        description="Optional max thinking tokens cap sent to llama-server when thinking is on.",
+    )
+    use_chat_template_kwargs: bool = Field(
+        default=True,
+        description="Also pass reasoning_effort / enable_thinking inside chat_template_kwargs "
+        "for llama-server Jinja templates (disable for strict cloud APIs).",
+    )
 
 
 class EmbeddingConfig(BaseModel):
@@ -65,10 +86,24 @@ class EmbeddingConfig(BaseModel):
     dimension: int = 384
 
 
+class UpsertConfig(BaseModel):
+    """Policy governing the UpsertAgent sub-agent for Pages and Books."""
+
+    auto_update_existing: bool = Field(
+        default=False,
+        description=(
+            "Conservative by default (False): when closely related items exist, ask the user "
+            "before updating. Set True to allow UpsertAgent to auto-update high-confidence matches."
+        ),
+    )
+    related_limit: int = Field(default=5, ge=1, le=20)
+
+
 class RuntimeSettings(BaseModel):
     """User-editable settings persisted in SQLite `settings` table."""
 
     suggestions: SuggestionToggles = Field(default_factory=SuggestionToggles)
+    upsert: UpsertConfig = Field(default_factory=UpsertConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     embeddings: EmbeddingConfig = Field(default_factory=EmbeddingConfig)
     scheduler_interval_seconds: float = 15.0
@@ -82,4 +117,4 @@ class AppConfig(BaseModel):
     port: int = Field(default_factory=lambda: int(os.environ.get("NOTES_BOT_PORT", "7420")))
     db_path: Path = Field(default_factory=default_db_path)
     scheduler_enabled: bool = True
-    max_ephemeral_turns: int = 6
+    max_ephemeral_turns: int = 2

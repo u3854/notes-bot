@@ -67,9 +67,25 @@ class OutputItem(BaseModel):
 class AgentResponse(BaseModel):
     """Fixed top-level schema returned by the main agent to every client UI."""
 
-    response: str
-    prompt: AgentPrompt | None = None
-    output: list[OutputItem] = Field(default_factory=list)
+    response: str = Field(
+        default="",
+        max_length=120,
+        description=(
+            "Ultra-brief status phrase only (e.g. 'Saved.', 'Found 1 note.', '42.', "
+            "'Shelves are user-managed.'). NEVER repeat note bodies or commands here."
+        ),
+    )
+    prompt: AgentPrompt | None = Field(
+        default=None,
+        description=(
+            "Optional interactive choice prompt. MUST be null when the request is already "
+            "complete and no user decision/disambiguation is needed."
+        ),
+    )
+    output: list[OutputItem] = Field(
+        default_factory=list,
+        description="Primary content: structured cards for items retrieved or created by tools.",
+    )
 
 
 def get_allowed_prompt_kinds(toggles: SuggestionToggles) -> list[str]:

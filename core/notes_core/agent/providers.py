@@ -49,6 +49,56 @@ class OpenAICompatibleProvider(LLMProvider):
     def __init__(self, config: LLMConfig) -> None:
         self.config = config
 
+    def build_payload(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        json_schema: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if tools and json_schema is not None:
+            raise ValueError(
+                "Cannot send both `tools` and `json_schema` in one request "
+                "(unsupported by llama-server)."
+            )
+        payload: dict[str, Any] = {
+            "model": self.config.model,
+            "messages": messages,
+            "temperature": self.config.temperature,
+            "max_tokens": self.config.max_tokens,
+        }
+        if self.config.top_p is not None:
+            payload["top_p"] = self.config.top_p
+        if self.config.top_k is not None:
+            payload["top_k"] = self.config.top_k
+        if self.config.reasoning_effort is not None:
+            payload["reasoning_effort"] = self.config.reasoning_effort
+            if self.config.use_chat_template_kwargs:
+                if self.config.reasoning_effort == "none":
+                    payload["chat_template_kwargs"] = {"enable_thinking": False}
+                else:
+                    payload["chat_template_kwargs"] = {
+                        "enable_thinking": True,
+                        "reasoning_effort": self.config.reasoning_effort,
+                    }
+        if self.config.reasoning_budget is not None and self.config.use_chat_template_kwargs:
+            payload["reasoning_budget"] = (
+                0 if self.config.reasoning_effort == "none" else self.config.reasoning_budget
+            )
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+        if json_schema is not None:
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "notes_bot_response",
+                    "strict": False,
+                    "schema": json_schema,
+                },
+            }
+        return payload
+
     async def complete(
         self,
         messages: list[dict[str, Any]],
@@ -62,24 +112,7 @@ class OpenAICompatibleProvider(LLMProvider):
         if self.config.api_key:
             headers["Authorization"] = f"Bearer {self.config.api_key}"
 
-        payload: dict[str, Any] = {
-            "model": self.config.model,
-            "messages": messages,
-            "temperature": self.config.temperature,
-            "max_tokens": self.config.max_tokens,
-        }
-        if tools:
-            payload["tools"] = tools
-            payload["tool_choice"] = "auto"
-        if json_schema is not None:
-            payload["response_format"] = {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "notes_bot_response",
-                    "strict": False,
-                    "schema": json_schema,
-                },
-            }
+        payload = self.build_payload(messages, tools=tools, json_schema=json_schema)
 
         async with httpx.AsyncClient(timeout=self.config.timeout_seconds) as client:
             resp = await client.post(url, json=payload, headers=headers)

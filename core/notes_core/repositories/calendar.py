@@ -87,6 +87,19 @@ class CalendarRepository:
                 )
             return self._get_event_by_id(conn, event_id)
 
+    def find_exact_event(self, title: str, start_at: str) -> EventRecord | None:
+        norm_title = " ".join(title.strip().lower().split())
+        start_iso = format_iso_utc(parse_iso_utc(start_at))
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                "SELECT id, title FROM events WHERE start_at = ? AND deleted_at IS NULL",
+                (start_iso,),
+            ).fetchall()
+            for row in rows:
+                if " ".join(row["title"].strip().lower().split()) == norm_title:
+                    return self._get_event_by_id(conn, row["id"])
+            return None
+
     def get_event(self, pointer_or_id: str) -> EventRecord:
         with self.db.connection() as conn:
             resolved = resolve_pointer(conn, pointer_or_id, ("event",))
