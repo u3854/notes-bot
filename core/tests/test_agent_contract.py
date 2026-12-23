@@ -19,6 +19,26 @@ from notes_core.retrieval.embeddings import NullEmbeddingProvider
 from notes_core.service import NotesService
 
 
+def test_system_prompt_includes_local_weekday_offset_and_utc():
+    from datetime import UTC, datetime
+
+    from notes_core.agent.orchestrator import build_system_prompt
+
+    prompt = build_system_prompt(
+        ["shelf:work"],
+        SuggestionToggles(
+            suggest_save_note=False,
+            suggest_new_book=False,
+            suggest_new_shelf=False,
+        ),
+        timezone_name="Asia/Kolkata",
+        now_utc=datetime(2026, 12, 23, 13, 45, 0, tzinfo=UTC),
+    )
+    assert "Wednesday, 2026-12-23 19:15:00 +05:30 (Asia/Kolkata)" in prompt
+    assert "UTC: 2026-12-23T13:45:00Z" in prompt
+    assert "local timezone" in prompt
+
+
 def test_dynamic_schema_omits_disabled_suggestion_kinds():
     full_schema = build_response_schema(
         SuggestionToggles(
@@ -52,6 +72,10 @@ def test_shelves_are_not_exposed_as_writable_agent_tools():
     assert "create_shelf" not in names
     assert "delete_shelf" not in names
     assert "list_shelves" in names
+    # Redundant update_page is removed; upsert_page handles both create & update
+    assert "update_page" not in names
+    assert "upsert_page" in names
+    assert "request_delete_page" in names
 
 
 def test_safe_calculator_allows_math_and_blocks_code():

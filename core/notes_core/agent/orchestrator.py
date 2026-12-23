@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import logging
 from collections import deque
+from datetime import UTC, datetime, tzinfo
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import ValidationError
 
@@ -22,27 +24,70 @@ from notes_core.agent.schemas import (
 from notes_core.agent.tools import TOOL_DEFINITIONS, ToolDispatcher
 from notes_core.agent.upsert_agent import UpsertAgent
 from notes_core.config import SuggestionToggles
-from notes_core.models import utc_now_iso
+from notes_core.scheduler import EventHub
 from notes_core.service import NotesService
 
 logger = logging.getLogger(__name__)
 MAX_TOOL_ITERATIONS = 5
 
 
-def build_system_prompt(shelves: list[str], toggles: SuggestionToggles) -> str:
+def _resolve_timezone(tz_name: str | None) -> tuple[tzinfo, str]:
+    """Resolve 'local', an IANA zone (e.g. 'Asia/Kolkata'), or fall back to UTC."""
+    raw = (tz_name or "").strip()
+    if not raw or raw.lower() == "local":
+        local_dt = datetime.now().astimezone()
+        tz = local_dt.tzinfo or UTC
+        label = local_dt.tzname() or "local"
+        return tz, label
+    try:
+        tz = ZoneInfo(raw)
+        return tz, raw
+    except ZoneInfoNotFoundError:
+        logger.warning("Unknown timezone %r; falling back to UTC.", raw)
+        return UTC, "UTC"
+
+
+def _format_time_context(tz_name: str | None, now_utc: datetime | None = None) -> str:
+    current_utc = (now_utc or datetime.now(UTC)).astimezone(UTC)
+    tz, tz_label = _resolve_timezone(tz_name)
+    local_dt = current_utc.astimezone(tz)
+    offset = local_dt.strftime("%z")
+    offset_fmt = f"{offset[:3]}:{offset[3:]}" if len(offset) == 5 else "+00:00"
+    local_str = local_dt.strftime("%A, %Y-%m-%d %H:%M:%S")
+    utc_str = current_utc.isoformat().replace("+00:00", "Z")
+    return f"Now: {local_str} {offset_fmt} ({tz_label}) | UTC: {utc_str}"
+
+
+def build_system_prompt(
+    shelves: list[str],
+    toggles: SuggestionToggles,
+    *,
+    timezone_name: str | None = "local",
+    now_utc: datetime | None = None,
+) -> str:
     allowed_kinds = ", ".join(get_allowed_prompt_kinds(toggles))
     shelf_list = ", ".join(shelves) if shelves else "(none)"
+    time_ctx = _format_time_context(timezone_name, now_utc=now_utc)
 
     return (
-        f"You are notes-bot (UTC {utc_now_iso()}), a concise user-driven notekeeper.\n"
+        f"You are notes-bot, a concise user-driven notekeeper.\n"
+        f"{time_ctx}\n"
         f"Shelves (immutable): {shelf_list}\n"
         "Entities: shelf:<slug>, book:<shelf>/<slug>, page:<shelf>/<slug>, "
         "event:<YYYY-MM-DD>/<slug> (no reminders), todo:<scope>/<slug>, "
         "rem:<YYYY-MM-DD>/<slug>.\n"
         "Strict rules:\n"
+        "- Interpret relative dates/times ('tomorrow 9 AM', 'next Monday') in the user's "
+        "local timezone above and convert to ISO-8601 UTC when calling tools.\n"
         "- Do ONLY what was asked; stop after it succeeds.\n"
-        "- ONLY call upsert_page/upsert_book/create_todo/create_reminder/create_event "
-        "when explicitly asked.\n"
+        "- ONLY call upsert_page/upsert_book/request_delete_page/create_todo/"
+        "create_reminder/create_event when explicitly asked.\n"
+        "- Use upsert_page for both saving new pages and updating existing ones "
+        "(pass target_pointer when updating a known page).\n"
+        "- Same-topic pages are allowed on different shelves. Within one shelf, keep ONE "
+        "canonical page per topic and reuse its pointer across multiple books (do not "
+        "duplicate pages for different books).\n"
+        "- request_delete_page NEVER deletes immediately; it emits a confirmation prompt.\n"
         "- Never invent extra reference notes, create shelves, use a todo as a workaround, "
         "or persist casual chat.\n"
         "- Put ALL retrieved/created content in `output` cards with exact pointers.\n"
@@ -62,10 +107,12 @@ class AgentOrchestrator:
         service: NotesService,
         *,
         provider: LLMProvider | None = None,
-        max_ephemeral_turns: int = 2,
+        hub: EventHub | None = None,
+        max_ephemeral_turns: int = 4,
     ) -> None:
         self.service = service
         self._explicit_provider = provider
+        self.hub = hub
         self.upsert_agent = UpsertAgent(service, provider_getter=self._get_provider)
         self.dispatcher = ToolDispatcher(service, upsert_agent=self.upsert_agent)
         self._history: deque[dict[str, str]] = deque(maxlen=max_ephemeral_turns * 2)
@@ -86,7 +133,14 @@ class AgentOrchestrator:
         provider = self._get_provider()
 
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": build_system_prompt(shelves, toggles)},
+            {
+                "role": "system",
+                "content": build_system_prompt(
+                    shelves,
+                    toggles,
+                    timezone_name=settings.default_timezone,
+                ),
+            },
             *list(self._history),
             {"role": "user", "content": user_message},
         ]
@@ -170,7 +224,9 @@ class AgentOrchestrator:
             parsed = _parse_agent_response(completion.content or "")
 
         enforced = enforce_suggestion_toggles(parsed, toggles)
-        enforced = _backfill_from_tool_results(enforced, turn_tool_results)
+        enforced = _backfill_from_tool_results(
+            enforced, turn_tool_results, service=self.service, hub=self.hub
+        )
 
         # Keep compact ephemeral window in RAM only (never written to Library)
         ptrs = [item.pointer for item in enforced.output if item.pointer]
@@ -225,8 +281,11 @@ def _parse_agent_response(raw_text: str) -> AgentResponse:
 def _backfill_from_tool_results(
     resp: AgentResponse,
     turn_tool_results: list[dict[str, Any]],
+    *,
+    service: NotesService | None = None,
+    hub: EventHub | None = None,
 ) -> AgentResponse:
-    """Deterministically attach structured cards/conflict prompts from tool results."""
+    """Deterministically attach structured cards and persisted confirm_action prompts."""
     existing_pointers = {item.pointer for item in resp.output if item.pointer}
     has_calc = any(item.kind == "calculation_result" for item in resp.output)
     additions: list[OutputItem] = []
@@ -236,7 +295,28 @@ def _backfill_from_tool_results(
         tool_name = entry.get("tool", "")
         payload = entry.get("output") or {}
 
-        if payload.get("conflict") and prompt is None:
+        if tool_name == "request_delete_page" and payload.get("ok"):
+            prec = payload.get("prompt_record") or {}
+            ppayload = prec.get("payload") or {}
+            options = [
+                PromptOption(id=opt["id"], label=opt["label"])
+                for opt in ppayload.get("options") or []
+            ] or [
+                PromptOption(id="confirm_delete", label="Confirm Delete"),
+                PromptOption(id="cancel", label="Cancel"),
+            ]
+            prompt_payload = {**ppayload, "prompt_id": prec.get("id")}
+            if hub is not None and prec:
+                hub.publish("prompt_created", prec)
+            prompt = AgentPrompt(
+                kind="confirm_action",
+                message=ppayload.get("message") or "Confirm deleting this page?",
+                options=options,
+                payload=prompt_payload,
+            )
+            continue
+
+        if payload.get("conflict"):
             entity_kind = payload.get("entity_kind", "page")
             existing_ptr = payload.get("existing_pointer")
             existing_title = payload.get(
@@ -244,24 +324,35 @@ def _backfill_from_tool_results(
             )
             update_label = "Link to existing" if entity_kind == "book" else "Update existing"
             new_label = "Create new book" if entity_kind == "book" else "Save new copy"
+            message = payload.get("error") or (
+                f"'{existing_title}' already exists at {existing_ptr}. "
+                f"{update_label} or {new_label.lower()}?"
+            )
+            options = [
+                PromptOption(id="update", label=update_label),
+                PromptOption(id="save_copy", label=new_label),
+                PromptOption(id="cancel", label="Cancel"),
+            ]
+            prompt_payload: dict[str, Any] = {
+                "action": f"upsert_{entity_kind}",
+                "entity_kind": entity_kind,
+                "existing_pointer": existing_ptr,
+                "related_pointers": payload.get("related_pointers") or [existing_ptr],
+                "candidate": payload.get("candidate") or {},
+                "blocked_by": payload.get("blocked_by"),
+                "message": message,
+                "options": [opt.model_dump() for opt in options],
+            }
+            if service is not None:
+                prec = service.prompts.create("confirm_action", prompt_payload)
+                prompt_payload["prompt_id"] = prec.id
+                if hub is not None:
+                    hub.publish("prompt_created", prec.model_dump())
             prompt = AgentPrompt(
                 kind="confirm_action",
-                message=payload.get("error")
-                or (
-                    f"'{existing_title}' already exists at {existing_ptr}. "
-                    f"{update_label} or {new_label.lower()}?"
-                ),
-                options=[
-                    PromptOption(id="update", label=update_label),
-                    PromptOption(id="save_copy", label=new_label),
-                    PromptOption(id="cancel", label="Cancel"),
-                ],
-                payload={
-                    "entity_kind": entity_kind,
-                    "existing_pointer": existing_ptr,
-                    "related_pointers": payload.get("related_pointers") or [existing_ptr],
-                    "candidate": payload.get("candidate") or {},
-                },
+                message=message,
+                options=options,
+                payload=prompt_payload,
             )
             continue
 

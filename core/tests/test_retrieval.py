@@ -59,6 +59,8 @@ def test_hybrid_search_keyword_semantic_and_filters(tmp_path):
     sem = svc.search("song")
     assert sem and sem[0].pointer == p_ffmpeg.pointer
     assert "semantic" in sem[0].matched_by
+    assert sem[0].vector_score == 1.0
+    assert sem[0].keyword_overlap == 0.0
 
     # Tag & shelf filter
     fin = svc.search("", shelf="work", tags=["finance"])
@@ -74,6 +76,11 @@ def test_hybrid_search_keyword_semantic_and_filters(tmp_path):
     )
     assert len(upcoming) == 1
     assert upcoming[0].title == "Dentist Checkup"
+
+    # FTS5 rebuild works cleanly with aligned tags_text schema
+    with db.transaction() as conn:
+        conn.execute("INSERT INTO search_docs_fts(search_docs_fts) VALUES('rebuild')")
+    assert svc.search("ffmpeg")[0].pointer == p_ffmpeg.pointer
     db.close()
 
 

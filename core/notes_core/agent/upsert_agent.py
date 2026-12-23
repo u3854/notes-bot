@@ -10,6 +10,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, ValidationError
 
 from notes_core.agent.providers import LLMProvider
+from notes_core.retrieval.search import token_jaccard_similarity
 from notes_core.service import NotesService
 
 logger = logging.getLogger(__name__)
@@ -55,7 +56,12 @@ def _upsert_system_prompt(auto_update: bool) -> str:
         "You are UpsertAgent, a focused sub-agent deciding how to persist ONE candidate item "
         "given closely related existing items on the same shelf.\n"
         f"{policy}\n"
-        "Rules:\n"
+        "Library rules:\n"
+        "- Same-topic pages are allowed on different shelves (related_items are already "
+        "scoped to the target shelf).\n"
+        "- Within one shelf, keep ONE canonical page per topic; Books are pointer lists, "
+        "so reuse page pointers across books instead of duplicating pages.\n"
+        "Decision rules:\n"
         "- Only reference a target_pointer that appears verbatim in related_items.\n"
         "- Choose create_new if the candidate is genuinely distinct from related_items.\n"
         "- Choose noop if related_items already completely covers the candidate.\n"
@@ -96,6 +102,8 @@ class UpsertAgent:
         settings = self.service.get_settings()
         auto_update = settings.upsert.auto_update_existing
         related_limit = settings.upsert.related_limit
+        sim_threshold = settings.upsert.similarity_block_threshold
+        kw_threshold = settings.upsert.keyword_overlap_threshold
 
         # 2. Fast path: exact duplicate check (0 LLM tokens)
         existing, is_exact = self.service.library.find_duplicate_page(shelf, title, body)
@@ -112,36 +120,74 @@ class UpsertAgent:
             page = self.service.create_page(shelf=shelf, title=title, body=body, tags=tags)
             return {"ok": True, "action": "create_new", "result": page.model_dump()}
 
-        # 4. Deterministic hybrid pre-search for closely related Pages on the same shelf
+        # 4. Fast path: exact normalized body match under a different title (0 LLM tokens)
+        body_match = self.service.library.find_duplicate_page_by_body(shelf, body)
+        if body_match is not None:
+            return {
+                "ok": False,
+                "action": "ask_user",
+                "conflict": True,
+                "blocked_by": "exact_body",
+                "entity_kind": "page",
+                "existing_pointer": body_match.pointer,
+                "existing_title": body_match.title,
+                "existing_body": body_match.body[:400],
+                "related_pointers": [body_match.pointer],
+                "candidate": {"shelf": shelf, "title": title, "body": body, "tags": tags or []},
+                "error": (
+                    f"A page with identical content already exists at {body_match.pointer} "
+                    f"('{body_match.title}'). Update it or save a new copy?"
+                ),
+            }
+
+        # 5. Deterministic hybrid pre-search for closely related Pages on the same shelf
+        candidate_text = f"{title} {body}".strip()
         related_hits = self.service.search(
-            f"{title} {body}".strip(),
+            candidate_text,
             entity_types=["page"],
             shelf=shelf,
             limit=related_limit,
         )
         related_map: dict[str, dict[str, Any]] = {}
         if existing is not None:
+            kw_overlap = round(
+                token_jaccard_similarity(candidate_text, f"{existing.title} {existing.body}"), 4
+            )
             related_map[existing.pointer] = {
                 "pointer": existing.pointer,
                 "title": existing.title,
-                "snippet": existing.body[:220],
+                "snippet": existing.body[:400],
                 "match": "same_title_or_slug",
+                "vector_score": None,
+                "keyword_overlap": kw_overlap,
             }
         for hit in related_hits:
-            if hit.pointer not in related_map:
+            full_page = self.service.library.get_page(hit.pointer)
+            kw_overlap = round(
+                token_jaccard_similarity(candidate_text, f"{full_page.title} {full_page.body}"),
+                4,
+            )
+            if hit.pointer in related_map:
+                related_map[hit.pointer]["vector_score"] = hit.vector_score
+                related_map[hit.pointer]["keyword_overlap"] = max(
+                    related_map[hit.pointer]["keyword_overlap"], kw_overlap
+                )
+            else:
                 related_map[hit.pointer] = {
                     "pointer": hit.pointer,
                     "title": hit.title,
                     "snippet": hit.snippet,
                     "match": "+".join(hit.matched_by) or "related",
+                    "vector_score": hit.vector_score,
+                    "keyword_overlap": kw_overlap,
                 }
 
-        # 5. Fast path: nothing closely related -> create immediately (0 LLM tokens)
+        # 6. Fast path: nothing closely related -> create immediately (0 LLM tokens)
         if not related_map:
             page = self.service.create_page(shelf=shelf, title=title, body=body, tags=tags)
             return {"ok": True, "action": "create_new", "result": page.model_dump()}
 
-        # 6. Focused 1-shot LLM decision over {candidate, related_items}
+        # 7. Focused 1-shot LLM decision over {candidate, related_items}
         decision = await self._decide(
             entity_kind="page",
             candidate={"shelf": shelf, "title": title, "body": body, "tags": tags or []},
@@ -159,8 +205,31 @@ class UpsertAgent:
 
         # Conservative guardrail enforced deterministically in code
         action = decision.action
+        blocked_by: str | None = None
+        block_reason: str | None = None
+
         if action == "update_existing" and not auto_update:
             action = "ask_user"
+            blocked_by = "conservative_mode"
+
+        # Hard deterministic similarity block on create_new
+        if action == "create_new":
+            blocker = _find_hard_blocker(
+                related_map,
+                sim_threshold=sim_threshold,
+                kw_threshold=kw_threshold,
+            )
+            if blocker is not None:
+                blocker_ptr, blocker_reason_code, blocker_msg = blocker
+                valid_target = blocker_ptr
+                action = "ask_user"
+                blocked_by = blocker_reason_code
+                block_reason = blocker_msg
+                logger.info(
+                    "UpsertAgent(page) hard-blocked create_new (%s): %s",
+                    blocker_reason_code,
+                    blocker_msg,
+                )
 
         if action == "noop":
             kept = self.service.library.get_page(valid_target)
@@ -186,17 +255,29 @@ class UpsertAgent:
 
         # action == "ask_user"
         ref = related_map[valid_target]
+        candidate_payload: dict[str, Any] = {
+            "shelf": shelf,
+            "title": title,
+            "body": body,
+            "tags": tags or [],
+        }
+        if decision.merged_title:
+            candidate_payload["merged_title"] = decision.merged_title
+        if decision.merged_body:
+            candidate_payload["merged_body"] = decision.merged_body
         return {
             "ok": False,
             "action": "ask_user",
             "conflict": True,
+            "blocked_by": blocked_by,
             "entity_kind": "page",
             "existing_pointer": valid_target,
             "existing_title": ref["title"],
             "existing_body": ref["snippet"],
             "related_pointers": list(related_map.keys()),
-            "candidate": {"shelf": shelf, "title": title, "body": body, "tags": tags or []},
-            "error": decision.reason
+            "candidate": candidate_payload,
+            "error": block_reason
+            or decision.reason
             or (
                 f"Closely related page '{ref['title']}' already exists at {valid_target}. "
                 "Update it or save a new copy?"
@@ -216,6 +297,8 @@ class UpsertAgent:
         settings = self.service.get_settings()
         auto_update = settings.upsert.auto_update_existing
         related_limit = settings.upsert.related_limit
+        sim_threshold = settings.upsert.similarity_block_threshold
+        kw_threshold = settings.upsert.keyword_overlap_threshold
 
         existing_books = self.service.library.list_books(shelf=shelf)
         norm_title = " ".join(title.strip().lower().split())
@@ -271,21 +354,30 @@ class UpsertAgent:
             return {"ok": True, "action": "create_new", "result": book.model_dump()}
 
         # Pre-search related books on the same shelf
+        candidate_text = f"{title} {description}".strip()
         related_hits = self.service.search(
-            f"{title} {description}".strip(),
+            candidate_text,
             entity_types=["book"],
             shelf=shelf,
             limit=related_limit,
         )
-        related_map = {
-            hit.pointer: {
+        related_map: dict[str, dict[str, Any]] = {}
+        for hit in related_hits:
+            full_book = self.service.library.get_book(hit.pointer)
+            kw_overlap = round(
+                token_jaccard_similarity(
+                    candidate_text, f"{full_book.title} {full_book.description}"
+                ),
+                4,
+            )
+            related_map[hit.pointer] = {
                 "pointer": hit.pointer,
                 "title": hit.title,
                 "snippet": hit.snippet,
                 "match": "+".join(hit.matched_by) or "related",
+                "vector_score": hit.vector_score,
+                "keyword_overlap": kw_overlap,
             }
-            for hit in related_hits
-        }
 
         if not related_map:
             book = self.service.create_book(
@@ -317,8 +409,29 @@ class UpsertAgent:
             else next(iter(related_map))
         )
         action = decision.action
+        blocked_by: str | None = None
+        block_reason: str | None = None
         if action == "update_existing" and not auto_update:
             action = "ask_user"
+            blocked_by = "conservative_mode"
+
+        if action == "create_new":
+            blocker = _find_hard_blocker(
+                related_map,
+                sim_threshold=sim_threshold,
+                kw_threshold=kw_threshold,
+            )
+            if blocker is not None:
+                blocker_ptr, blocker_reason_code, blocker_msg = blocker
+                valid_target = blocker_ptr
+                action = "ask_user"
+                blocked_by = blocker_reason_code
+                block_reason = blocker_msg
+                logger.info(
+                    "UpsertAgent(book) hard-blocked create_new (%s): %s",
+                    blocker_reason_code,
+                    blocker_msg,
+                )
 
         if action == "noop":
             kept = self.service.library.get_book(valid_target)
@@ -356,6 +469,7 @@ class UpsertAgent:
             "ok": False,
             "action": "ask_user",
             "conflict": True,
+            "blocked_by": blocked_by,
             "entity_kind": "book",
             "existing_pointer": valid_target,
             "existing_title": ref["title"],
@@ -365,8 +479,10 @@ class UpsertAgent:
                 "title": title,
                 "description": description,
                 "initial_pages": initial_pages or [],
+                "allow_cross_shelf": allow_cross_shelf,
             },
-            "error": decision.reason
+            "error": block_reason
+            or decision.reason
             or (
                 f"Closely related book '{ref['title']}' already exists at {valid_target}. "
                 "Update it or create a new book?"
@@ -417,3 +533,48 @@ class UpsertAgent:
                 target_pointer=related_items[0]["pointer"],
                 reason="Found closely related item; confirm whether to update or save new.",
             )
+
+
+def _find_hard_blocker(
+    related_map: dict[str, dict[str, Any]],
+    *,
+    sim_threshold: float,
+    kw_threshold: float,
+) -> tuple[str, str, str] | None:
+    """Return (pointer, reason_code, message) if any match exceeds hard duplicate thresholds."""
+    for ptr, info in related_map.items():
+        if info.get("match") == "same_title_or_slug":
+            return (
+                ptr,
+                "same_title_or_slug",
+                f"A matching title/slug already exists at {ptr} ('{info['title']}'). "
+                "Update it or save a new copy?",
+            )
+    best_vec: tuple[float, str, dict[str, Any]] | None = None
+    best_kw: tuple[float, str, dict[str, Any]] | None = None
+    for ptr, info in related_map.items():
+        vscore = info.get("vector_score")
+        if isinstance(vscore, (int, float)) and vscore >= sim_threshold:
+            if best_vec is None or vscore > best_vec[0]:
+                best_vec = (float(vscore), ptr, info)
+        kscore = info.get("keyword_overlap")
+        if isinstance(kscore, (int, float)) and kscore >= kw_threshold:
+            if best_kw is None or kscore > best_kw[0]:
+                best_kw = (float(kscore), ptr, info)
+    if best_vec is not None:
+        score, ptr, info = best_vec
+        return (
+            ptr,
+            "vector_similarity",
+            f"Very similar item already exists at {ptr} ('{info['title']}', "
+            f"similarity {score:.2f}). Update it or save a new copy?",
+        )
+    if best_kw is not None:
+        score, ptr, info = best_kw
+        return (
+            ptr,
+            "keyword_overlap",
+            f"Very similar item already exists at {ptr} ('{info['title']}', "
+            f"keyword overlap {score:.2f}). Update it or save a new copy?",
+        )
+    return None

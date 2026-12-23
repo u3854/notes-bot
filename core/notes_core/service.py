@@ -198,6 +198,43 @@ class NotesService:
         self.library.delete_page(page.id)
         self.search_index.remove_document("page", page.id)
 
+    def request_delete_page(self, pointer_or_id: str) -> tuple[PendingPromptRecord, dict[str, Any]]:
+        """Persist a mechanical confirmation prompt to delete a Page (does NOT delete yet)."""
+        impact = self.library.get_page_impact(pointer_or_id)
+        page = impact["page"]
+        assert isinstance(page, PageRecord)
+        affected_books = impact["affected_books"]
+        affected_reminders = impact["affected_reminders"]
+
+        details: list[str] = []
+        if affected_books:
+            details.append(f"linked in {len(affected_books)} book(s)")
+        if affected_reminders:
+            details.append(f"targeted by {len(affected_reminders)} reminder(s)")
+        suffix = f" ({', '.join(details)})" if details else ""
+        message = f"Delete page '{page.title}' ({page.pointer}){suffix}?"
+
+        payload: dict[str, Any] = {
+            "action": "delete_page",
+            "entity_kind": "page",
+            "pointer": page.pointer,
+            "title": page.title,
+            "affected_books": affected_books,
+            "affected_reminders": affected_reminders,
+            "message": message,
+            "options": [
+                {"id": "confirm_delete", "label": "Confirm Delete"},
+                {"id": "cancel", "label": "Cancel"},
+            ],
+        }
+        prompt = self.prompts.create("confirm_action", payload)
+        return prompt, {
+            "pointer": page.pointer,
+            "title": page.title,
+            "affected_books": affected_books,
+            "affected_reminders": affected_reminders,
+        }
+
     # ── Calendar ──────────────────────────────────────────────────────────────
 
     def create_event(
@@ -410,15 +447,82 @@ class NotesService:
 
         if prompt.kind == "reminder_due":
             rem_pointer = payload.get("reminder_pointer")
-            if rem_pointer and option_id in ("complete", "dismiss"):
-                new_status: ReminderStatus = "completed" if option_id == "complete" else "dismissed"
+            if rem_pointer and option_id in ("complete", "dismiss", "stop"):
                 try:
-                    self.update_reminder(rem_pointer, status=new_status)
+                    rem = self.reminders.get_reminder(rem_pointer)
+                    if rem.recurrence is not None:
+                        # For recurring reminders, Done/Dismiss only clears this occurrence's
+                        # prompt; only explicit 'stop' disables future recurrences.
+                        if option_id == "stop":
+                            self.update_reminder(rem_pointer, status="dismissed")
+                    else:
+                        new_status: ReminderStatus = (
+                            "completed" if option_id == "complete" else "dismissed"
+                        )
+                        self.update_reminder(rem_pointer, status=new_status)
                 except NotFoundError:
                     pass
             return self.prompts.resolve(
-                prompt_id, "dismissed" if option_id == "dismiss" else "resolved"
+                prompt_id, "dismissed" if option_id in ("dismiss", "stop") else "resolved"
             )
+
+        if prompt.kind == "confirm_action":
+            action = payload.get("action")
+            if option_id == "cancel":
+                return self.prompts.resolve(prompt_id, "dismissed")
+
+            if action == "delete_page":
+                ptr = payload.get("pointer")
+                if option_id in ("confirm_delete", "confirm", "delete") and isinstance(ptr, str):
+                    self.delete_page(ptr)
+                    return self.prompts.resolve(prompt_id, "resolved")
+                return self.prompts.resolve(prompt_id, "dismissed")
+
+            if action == "upsert_page":
+                existing_ptr = payload.get("existing_pointer")
+                candidate = payload.get("candidate") or {}
+                if option_id == "update" and isinstance(existing_ptr, str):
+                    self.update_page(
+                        existing_ptr,
+                        title=candidate.get("merged_title") or candidate.get("title"),
+                        body=candidate.get("merged_body") or candidate.get("body"),
+                        tags=candidate.get("tags"),
+                    )
+                    return self.prompts.resolve(prompt_id, "resolved")
+                if option_id == "save_copy" and candidate.get("shelf") and candidate.get("title"):
+                    self.create_page(
+                        shelf=candidate["shelf"],
+                        title=candidate["title"],
+                        body=candidate.get("body", ""),
+                        tags=candidate.get("tags"),
+                    )
+                    return self.prompts.resolve(prompt_id, "resolved")
+
+            if action == "upsert_book":
+                existing_ptr = payload.get("existing_pointer")
+                candidate = payload.get("candidate") or {}
+                allow_cross = bool(candidate.get("allow_cross_shelf", False))
+                if option_id == "update" and isinstance(existing_ptr, str):
+                    for page_ptr in candidate.get("initial_pages") or []:
+                        self.add_page_to_book(
+                            existing_ptr,
+                            page_ptr,
+                            added_by="agent_approved",
+                            allow_cross_shelf=allow_cross,
+                        )
+                    return self.prompts.resolve(prompt_id, "resolved")
+                if option_id == "save_copy" and candidate.get("shelf") and candidate.get("title"):
+                    self.create_book(
+                        shelf=candidate["shelf"],
+                        title=candidate["title"],
+                        description=candidate.get("description", ""),
+                        created_by="agent_approved",
+                        initial_pages=candidate.get("initial_pages"),
+                        allow_cross_shelf=allow_cross,
+                    )
+                    return self.prompts.resolve(prompt_id, "resolved")
+
+            return self.prompts.resolve(prompt_id, "resolved")
 
         return self.prompts.resolve(
             prompt_id, "dismissed" if option_id in ("skip", "dismiss", "cancel") else "resolved"

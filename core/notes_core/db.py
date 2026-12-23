@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 import threading
@@ -173,6 +174,7 @@ CREATE TABLE IF NOT EXISTS search_docs (
     pointer TEXT NOT NULL,
     shelf_id TEXT,
     tags_json TEXT NOT NULL DEFAULT '[]',
+    tags_text TEXT NOT NULL DEFAULT '',
     temporal_at TEXT,
     title TEXT NOT NULL,
     content TEXT NOT NULL,
@@ -184,7 +186,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS search_docs_fts USING fts5(
     pointer,
     title,
     content,
-    tags,
+    tags_text,
     content='search_docs',
     content_rowid='doc_id',
     tokenize='porter unicode61'
@@ -257,6 +259,7 @@ class Database:
     def migrate(self) -> None:
         with self._lock:
             self._conn.executescript(SCHEMA_SQL)
+            self._migrate_search_docs_fts()
             # Detect existing sqlite-vec table dimension if already created
             if self.vec_enabled:
                 row = self._conn.execute(
@@ -264,6 +267,49 @@ class Database:
                 ).fetchone()
                 if row and row["sql"]:
                     self._vec_dim = _parse_vec_dim(row["sql"])
+
+    def _migrate_search_docs_fts(self) -> None:
+        """Align legacy DBs where search_docs_fts declared `tags` instead of `tags_text`."""
+        cols = {
+            r["name"]
+            for r in self._conn.execute("PRAGMA table_info(search_docs)").fetchall()
+        }
+        needs_fts_rebuild = False
+        if "tags_text" not in cols:
+            self._conn.execute(
+                "ALTER TABLE search_docs ADD COLUMN tags_text TEXT NOT NULL DEFAULT ''"
+            )
+            rows = self._conn.execute("SELECT doc_id, tags_json FROM search_docs").fetchall()
+            for row in rows:
+                tags = json.loads(row["tags_json"] or "[]")
+                self._conn.execute(
+                    "UPDATE search_docs SET tags_text = ? WHERE doc_id = ?",
+                    (" ".join(str(t) for t in tags), row["doc_id"]),
+                )
+            needs_fts_rebuild = True
+
+        fts_row = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='search_docs_fts'"
+        ).fetchone()
+        if fts_row and fts_row["sql"] and "tags_text" not in fts_row["sql"]:
+            needs_fts_rebuild = True
+
+        if needs_fts_rebuild:
+            self._conn.executescript(
+                """
+                DROP TABLE IF EXISTS search_docs_fts;
+                CREATE VIRTUAL TABLE search_docs_fts USING fts5(
+                    pointer,
+                    title,
+                    content,
+                    tags_text,
+                    content='search_docs',
+                    content_rowid='doc_id',
+                    tokenize='porter unicode61'
+                );
+                INSERT INTO search_docs_fts(search_docs_fts) VALUES('rebuild');
+                """
+            )
 
     def ensure_vec_table(self, dim: int) -> bool:
         """Ensure sqlite-vec virtual table matches the active embedding dimension."""

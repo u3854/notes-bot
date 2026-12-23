@@ -340,6 +340,50 @@ class LibraryRepository:
                 return self._get_page_by_id(conn, near_match_id), False
             return None, False
 
+    def find_duplicate_page_by_body(self, shelf: str, body: str) -> PageRecord | None:
+        """Return an existing active page on the same shelf with identical normalized body."""
+        norm_body = " ".join(body.strip().split())
+        if not norm_body:
+            return None
+        with self.db.connection() as conn:
+            try:
+                shelf_rec = self._resolve_shelf(conn, shelf)
+            except NotFoundError:
+                return None
+            rows = conn.execute(
+                "SELECT id, body FROM pages WHERE shelf_id = ? AND deleted_at IS NULL",
+                (shelf_rec.id,),
+            ).fetchall()
+            for row in rows:
+                if " ".join(row["body"].strip().split()) == norm_body:
+                    return self._get_page_by_id(conn, row["id"])
+            return None
+
+    def get_page_impact(self, pointer_or_id: str) -> dict[str, object]:
+        """Return a page plus active book and reminder pointers referencing it."""
+        with self.db.connection() as conn:
+            resolved = resolve_pointer(conn, pointer_or_id, ("page",))
+            if not resolved:
+                raise NotFoundError(f"Page not found: {pointer_or_id}")
+            page = self._get_page_by_id(conn, resolved.entity_id)
+            rem_rows = conn.execute(
+                """
+                SELECT r.pointer
+                FROM reminder_targets rt
+                JOIN reminders r ON r.id = rt.reminder_id
+                WHERE rt.target_type = 'page'
+                  AND rt.target_id = ?
+                  AND r.deleted_at IS NULL
+                ORDER BY r.pointer ASC
+                """,
+                (page.id,),
+            ).fetchall()
+            return {
+                "page": page,
+                "affected_books": list(page.book_pointers),
+                "affected_reminders": [r["pointer"] for r in rem_rows],
+            }
+
     def list_pages(self, shelf: str | None = None, tag: str | None = None) -> list[PageRecord]:
         with self.db.connection() as conn:
             if shelf:
@@ -422,6 +466,10 @@ class LibraryRepository:
             if not resolved:
                 raise NotFoundError(f"Page not found: {pointer_or_id}")
             conn.execute("DELETE FROM book_pages WHERE page_id = ?", (resolved.entity_id,))
+            conn.execute(
+                "DELETE FROM reminder_targets WHERE target_type = 'page' AND target_id = ?",
+                (resolved.entity_id,),
+            )
             conn.execute(
                 "UPDATE pages SET deleted_at = ?, updated_at = ?, version = version + 1 "
                 "WHERE id = ?",

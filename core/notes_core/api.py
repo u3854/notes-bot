@@ -161,12 +161,13 @@ def create_app(
     app_config = config or AppConfig()
     db = Database(app_config.db_path)
     service = NotesService(db, embedding_provider=embedding_provider)
+    hub = EventHub()
     orchestrator = AgentOrchestrator(
         service,
         provider=llm_provider,
+        hub=hub,
         max_ephemeral_turns=app_config.max_ephemeral_turns,
     )
-    hub = EventHub()
     scheduler = DeterministicScheduler(service, hub=hub)
 
     @asynccontextmanager
@@ -251,6 +252,17 @@ def create_app(
             lambda: service.respond_to_pending_prompt(prompt_id, body.option_id, body.extra)
         )
         hub.publish("prompt_resolved", resolved.model_dump())
+        if resolved.kind == "confirm_action" and resolved.status == "resolved":
+            entity_kind = resolved.payload.get("entity_kind")
+            if entity_kind:
+                hub.publish(
+                    "entity_updated",
+                    {
+                        "entity_type": entity_kind,
+                        "pointer": resolved.payload.get("pointer")
+                        or resolved.payload.get("existing_pointer"),
+                    },
+                )
         return resolved.model_dump()
 
     @app.get("/api/v1/events/stream")

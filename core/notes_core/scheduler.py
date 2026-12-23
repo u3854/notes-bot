@@ -81,16 +81,21 @@ class DeterministicScheduler:
 
         for row in due_rows:
             rem = self.service.reminders.get_reminder(row["id"])
+            is_recurring = rem.recurrence is not None
+            options = [
+                {"id": "complete", "label": "Done"},
+                {"id": "dismiss", "label": "Dismiss"},
+            ]
+            if is_recurring:
+                options.append({"id": "stop", "label": "Stop recurring"})
             payload = {
                 "reminder_id": rem.id,
                 "reminder_pointer": rem.pointer,
                 "message": rem.message,
                 "scheduled_for": rem.trigger_at,
+                "is_recurring": is_recurring,
                 "targets": [t.model_dump() for t in rem.targets],
-                "options": [
-                    {"id": "complete", "label": "Done"},
-                    {"id": "dismiss", "label": "Dismiss"},
-                ],
+                "options": options,
             }
             prompt = self.service.prompts.create("reminder_due", payload)
             emitted.append(prompt)

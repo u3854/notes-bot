@@ -59,3 +59,35 @@ def test_scheduler_fires_reminder_and_recurring_closure(tmp_path):
     assert resolved.status == "resolved"
     assert svc.calendar.list_occurrences(event.pointer)[0].status == "closed"
     db.close()
+
+
+def test_recurring_reminder_done_or_dismiss_preserves_schedule_until_stop(tmp_path):
+    db = Database(tmp_path / "test.db")
+    svc = NotesService(db, embedding_provider=NullEmbeddingProvider())
+    rem = svc.create_reminder(
+        "Standup check-in",
+        trigger_at="2026-12-23T09:00:00Z",
+        recurrence=RecurrenceRule(freq="daily", interval=1),
+    )
+    scheduler = DeterministicScheduler(svc)
+
+    emitted = scheduler.tick(datetime(2026, 12, 23, 9, 1, tzinfo=UTC))
+    assert len(emitted) == 1
+    assert emitted[0].payload["is_recurring"] is True
+    option_ids = [o["id"] for o in emitted[0].payload["options"]]
+    assert "stop" in option_ids
+
+    # Done resolves ONLY this prompt; recurring reminder stays active at next day
+    resolved = svc.respond_to_pending_prompt(emitted[0].id, "complete")
+    assert resolved.status == "resolved"
+    updated = svc.reminders.get_reminder(rem.pointer)
+    assert updated.status == "active"
+    assert updated.trigger_at == "2026-12-24T09:00:00Z"
+
+    # Next day fires again; explicit 'stop' disables future recurrences
+    emitted_next = scheduler.tick(datetime(2026, 12, 24, 9, 1, tzinfo=UTC))
+    assert len(emitted_next) == 1
+    stopped = svc.respond_to_pending_prompt(emitted_next[0].id, "stop")
+    assert stopped.status == "dismissed"
+    assert svc.reminders.get_reminder(rem.pointer).status == "dismissed"
+    db.close()

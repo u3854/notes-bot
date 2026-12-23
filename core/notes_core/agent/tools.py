@@ -141,15 +141,10 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         required=["shelf", "title"],
     ),
     _fn(
-        "update_page",
-        "Update an existing Page by pointer.",
-        {
-            "pointer": {"type": "string"},
-            "title": {"type": "string"},
-            "body": {"type": "string"},
-            "tags": {"type": "array", "items": {"type": "string"}},
-            "shelf": {"type": "string"},
-        },
+        "request_delete_page",
+        "Start deletion of an existing Page by pointer. Does NOT delete immediately; creates a "
+        "mechanical confirmation prompt for the user. ONLY call when explicitly asked to delete.",
+        {"pointer": {"type": "string"}},
         required=["pointer"],
     ),
     _fn(
@@ -391,6 +386,17 @@ class ToolDispatcher:
             tags=args.get("tags"),
         )
         return page.model_dump()
+
+    def _tool_request_delete_page(self, args: dict[str, Any]) -> dict[str, Any]:
+        prompt, impact = self.service.request_delete_page(args["pointer"])
+        return {
+            "__tool_response__": {
+                "ok": True,
+                "action": "confirm_delete",
+                "prompt_record": prompt.model_dump(),
+                "impact": impact,
+            }
+        }
 
     def _tool_update_page(self, args: dict[str, Any]) -> dict[str, Any]:
         page = self.service.update_page(

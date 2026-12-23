@@ -31,6 +31,8 @@ class SearchResult(BaseModel):
     tags: list[str] = Field(default_factory=list)
     temporal_at: str | None = None
     score: float
+    vector_score: float | None = None
+    keyword_overlap: float = 0.0
     matched_by: list[str] = Field(default_factory=list)
 
 
@@ -59,6 +61,15 @@ def _build_fts_query(raw_query: str) -> str:
         return ""
     # Prefix-enabled OR query keeps recall high while BM25 boosts exact multi-term matches
     return " OR ".join(f'"{tok}"*' for tok in tokens[:16])
+
+
+def token_jaccard_similarity(text_a: str, text_b: str) -> float:
+    """Compute token-set Jaccard overlap in [0.0, 1.0] using alphanumeric lowercase tokens."""
+    tokens_a = {t.lower() for t in _FTS_TOKEN_RE.findall(text_a) if len(t) > 1}
+    tokens_b = {t.lower() for t in _FTS_TOKEN_RE.findall(text_b) if len(t) > 1}
+    if not tokens_a or not tokens_b:
+        return 0.0
+    return len(tokens_a & tokens_b) / len(tokens_a | tokens_b)
 
 
 class SearchIndex:
@@ -104,12 +115,14 @@ class SearchIndex:
 
         with self.db.transaction() as conn:
             existing = conn.execute(
-                "SELECT doc_id, pointer, title, content, tags_json FROM search_docs "
+                "SELECT doc_id, pointer, title, content, tags_json, tags_text FROM search_docs "
                 "WHERE entity_type = ? AND entity_id = ?",
                 (entity_type, entity_id),
             ).fetchone()
             if existing:
-                old_tags = " ".join(json.loads(existing["tags_json"] or "[]"))
+                old_tags = existing["tags_text"] or " ".join(
+                    json.loads(existing["tags_json"] or "[]")
+                )
                 self._fts_delete(
                     conn,
                     existing["doc_id"],
@@ -121,7 +134,7 @@ class SearchIndex:
                 conn.execute(
                     """
                     UPDATE search_docs
-                    SET pointer = ?, shelf_id = ?, tags_json = ?, temporal_at = ?,
+                    SET pointer = ?, shelf_id = ?, tags_json = ?, tags_text = ?, temporal_at = ?,
                         title = ?, content = ?, embedding_model = ?
                     WHERE doc_id = ?
                     """,
@@ -129,6 +142,7 @@ class SearchIndex:
                         pointer,
                         shelf_id,
                         tags_json,
+                        tags_text,
                         temporal_at,
                         title,
                         content,
@@ -141,10 +155,10 @@ class SearchIndex:
                 cur = conn.execute(
                     """
                     INSERT INTO search_docs (
-                        entity_type, entity_id, pointer, shelf_id, tags_json,
+                        entity_type, entity_id, pointer, shelf_id, tags_json, tags_text,
                         temporal_at, title, content, embedding_model
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         entity_type,
@@ -152,6 +166,7 @@ class SearchIndex:
                         pointer,
                         shelf_id,
                         tags_json,
+                        tags_text,
                         temporal_at,
                         title,
                         content,
@@ -188,13 +203,15 @@ class SearchIndex:
     def remove_document(self, entity_type: EntityType, entity_id: str) -> None:
         with self.db.transaction() as conn:
             existing = conn.execute(
-                "SELECT doc_id, pointer, title, content, tags_json FROM search_docs "
+                "SELECT doc_id, pointer, title, content, tags_json, tags_text FROM search_docs "
                 "WHERE entity_type = ? AND entity_id = ?",
                 (entity_type, entity_id),
             ).fetchone()
             if not existing:
                 return
-            old_tags = " ".join(json.loads(existing["tags_json"] or "[]"))
+            old_tags = existing["tags_text"] or " ".join(
+                json.loads(existing["tags_json"] or "[]")
+            )
             self._fts_delete(
                 conn,
                 existing["doc_id"],
@@ -306,6 +323,21 @@ class SearchIndex:
                 list(rrf_scores.keys()),
             ).fetchall()
 
+            # Compute exact cosine similarities for matched docs when embeddings are enabled
+            cosine_by_doc: dict[int, float] = {}
+            if query_vec is not None and doc_rows:
+                dim = len(query_vec)
+                emb_rows = conn.execute(
+                    f"SELECT doc_id, dim, vector FROM search_embeddings "
+                    f"WHERE doc_id IN ({placeholders}) AND dim = ?",
+                    [*rrf_scores.keys(), dim],
+                ).fetchall()
+                for er in emb_rows:
+                    vec = _unpack_f32(er["vector"], int(er["dim"]))
+                    cosine_by_doc[int(er["doc_id"])] = round(
+                        _cosine_similarity(query_vec, vec), 4
+                    )
+
             results = []
             for row in doc_rows:
                 if entity_types and row["entity_type"] not in entity_types:
@@ -320,11 +352,19 @@ class SearchIndex:
                 if required_tags and not required_tags.issubset(set(row_tags)):
                     continue
                 doc_id = int(row["doc_id"])
+                kw_overlap = round(
+                    token_jaccard_similarity(
+                        clean_query, f"{row['title']} {row['content'] or ''}"
+                    ),
+                    4,
+                )
                 results.append(
                     self._row_to_result(
                         row,
                         row_tags,
                         score=round(rrf_scores[doc_id], 6),
+                        vector_score=cosine_by_doc.get(doc_id),
+                        keyword_overlap=kw_overlap,
                         matched_by=matched_sources[doc_id],
                     )
                 )
@@ -395,7 +435,7 @@ class SearchIndex:
     ) -> None:
         conn.execute(
             """
-            INSERT INTO search_docs_fts (rowid, pointer, title, content, tags)
+            INSERT INTO search_docs_fts (rowid, pointer, title, content, tags_text)
             VALUES (?, ?, ?, ?, ?)
             """,
             (doc_id, pointer, title, content, tags_text),
@@ -412,7 +452,9 @@ class SearchIndex:
     ) -> None:
         conn.execute(
             """
-            INSERT INTO search_docs_fts (search_docs_fts, rowid, pointer, title, content, tags)
+            INSERT INTO search_docs_fts (
+                search_docs_fts, rowid, pointer, title, content, tags_text
+            )
             VALUES ('delete', ?, ?, ?, ?, ?)
             """,
             (doc_id, pointer, title, content, tags_text),
@@ -452,9 +494,11 @@ class SearchIndex:
         *,
         score: float,
         matched_by: list[str],
+        vector_score: float | None = None,
+        keyword_overlap: float = 0.0,
     ) -> SearchResult:
         content: str = row["content"] or ""
-        snippet = content if len(content) <= 220 else content[:217].rstrip() + "..."
+        snippet = content if len(content) <= 400 else content[:397].rstrip() + "..."
         return SearchResult(
             entity_type=row["entity_type"],
             entity_id=row["entity_id"],
@@ -465,5 +509,7 @@ class SearchIndex:
             tags=tags,
             temporal_at=row["temporal_at"],
             score=score,
+            vector_score=vector_score,
+            keyword_overlap=keyword_overlap,
             matched_by=matched_by,
         )

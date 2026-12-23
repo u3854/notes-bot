@@ -205,5 +205,168 @@ async def test_upsert_book_conservative_overlap_and_orchestrator_wiring(tmp_path
     assert resp.prompt.kind == "confirm_action"
     assert resp.prompt.payload["entity_kind"] == "book"
     assert resp.prompt.payload["existing_pointer"] == book.pointer
+    assert resp.prompt.payload["action"] == "upsert_book"
+    assert resp.prompt.payload.get("prompt_id") is not None
     assert len(svc.library.list_books()) == 1
+
+    # Confirming mechanically via pending_prompts links the page with zero LLM calls
+    calls_before = len(mock.recorded_calls)
+    resolved = svc.respond_to_pending_prompt(resp.prompt.payload["prompt_id"], "update")
+    assert resolved.status == "resolved"
+    assert [pg.pointer for pg in svc.library.get_book(book.pointer).pages] == [p.pointer]
+    assert len(mock.recorded_calls) == calls_before
+    db.close()
+
+
+class _FixedEmbeddingProvider:
+    name = "fake-sim"
+    model_name = "fake-sim-2d"
+    enabled = True
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        out: list[list[float]] = []
+        for t in texts:
+            low = t.lower()
+            if "ffmpeg" in low or "mp3" in low or "cover" in low:
+                out.append([1.0, 0.0])
+            elif "docker" in low or "container" in low:
+                out.append([0.92, 0.39])  # cos ~ 0.92 with [1, 0]
+            else:
+                out.append([0.0, 1.0])
+        return out
+
+
+async def test_upsert_page_hard_blocks_body_match_vector_and_keyword_and_allows_other_shelf(
+    tmp_path,
+):
+    db = Database(tmp_path / "test.db")
+    svc = NotesService(db, embedding_provider=_FixedEmbeddingProvider())
+    svc.create_shelf("Work")
+    svc.create_shelf("Personal")
+
+    orig = svc.create_page(
+        "work",
+        "MP3 Artwork Guide",
+        "ffmpeg -i in.mp3 -i cover.jpg -c copy out.mp3",
+    )
+
+    mock = MockLLMProvider()
+    agent = UpsertAgent(svc, provider_getter=lambda: mock)
+
+    # 1. Exact body under a DIFFERENT title on same shelf -> blocked with 0 LLM calls
+    r_body = await agent.upsert_page(
+        shelf="work",
+        title="Audio Tagging Snippet",
+        body="ffmpeg -i in.mp3 -i cover.jpg -c copy out.mp3",
+    )
+    assert r_body["ok"] is False
+    assert r_body["action"] == "ask_user"
+    assert r_body["blocked_by"] == "exact_body"
+    assert r_body["existing_pointer"] == orig.pointer
+    assert len(mock.recorded_calls) == 0
+
+    # 2. Same topic/body on a DIFFERENT shelf -> allowed cleanly with 0 LLM calls
+    r_other_shelf = await agent.upsert_page(
+        shelf="personal",
+        title="MP3 Artwork Guide",
+        body="ffmpeg -i in.mp3 -i cover.jpg -c copy out.mp3",
+    )
+    assert r_other_shelf["ok"] is True
+    assert r_other_shelf["action"] == "create_new"
+    assert r_other_shelf["result"]["pointer"] == "page:personal/mp3-artwork-guide"
+    assert len(mock.recorded_calls) == 0
+
+    # 3. High vector similarity (>= 0.85) hard-blocks even if LLM returns create_new
+    mock_create = MockLLMProvider(
+        responses=[
+            LLMCompletion(
+                content=json.dumps({"action": "create_new", "reason": "Looks different to me."})
+            )
+        ]
+    )
+    agent_vec = UpsertAgent(svc, provider_getter=lambda: mock_create)
+    r_vec = await agent_vec.upsert_page(
+        shelf="work",
+        title="MP3 Cover Tips",
+        body="Different text describing ffmpeg cover embedding for mp3 files.",
+    )
+    assert r_vec["ok"] is False
+    assert r_vec["action"] == "ask_user"
+    assert r_vec["blocked_by"] == "vector_similarity"
+    assert r_vec["existing_pointer"] == orig.pointer
+
+    # 4. High keyword overlap (>= 0.75) hard-blocks even with embeddings disabled
+    svc_kw = NotesService(db, embedding_provider=NullEmbeddingProvider())
+    mock_kw = MockLLMProvider(
+        responses=[
+            LLMCompletion(
+                content=json.dumps({"action": "create_new", "reason": "Let me create it."})
+            )
+        ]
+    )
+    agent_kw = UpsertAgent(svc_kw, provider_getter=lambda: mock_kw)
+    r_kw = await agent_kw.upsert_page(
+        shelf="work",
+        title="MP3 Artwork Guide",
+        body="ffmpeg -i in.mp3 -i cover.jpg -c copy out.mp3 extra",
+    )
+    assert r_kw["ok"] is False
+    assert r_kw["action"] == "ask_user"
+    assert r_kw["blocked_by"] in ("same_title_or_slug", "keyword_overlap")
+    assert len(svc.library.list_pages(shelf="work")) == 1
+    db.close()
+
+
+async def test_request_delete_page_and_mechanical_confirm_actions(tmp_path):
+    db = Database(tmp_path / "test.db")
+    svc = NotesService(db, embedding_provider=NullEmbeddingProvider())
+    svc.create_shelf("Work")
+    page = svc.create_page("work", "Temp Note", "delete me later")
+    book = svc.create_book("work", "Scratch Book", initial_pages=[page.pointer])
+    rem = svc.create_reminder(
+        "Check temp note",
+        trigger_at="2026-12-30T10:00:00Z",
+        targets=[page.pointer],
+    )
+
+    # Agent calls request_delete_page -> must NOT delete immediately
+    mock = MockLLMProvider(
+        responses=[
+            LLMCompletion(
+                tool_calls=[
+                    ToolCall(
+                        id="del1",
+                        name="request_delete_page",
+                        arguments={"pointer": page.pointer},
+                    )
+                ]
+            ),
+            LLMCompletion(
+                content=json.dumps({"response": "Confirm deletion?", "prompt": None, "output": []})
+            ),
+        ]
+    )
+    orch = AgentOrchestrator(svc, provider=mock)
+    resp = await orch.run_turn(f"delete {page.pointer}")
+    assert resp.prompt is not None
+    assert resp.prompt.kind == "confirm_action"
+    assert resp.prompt.payload["action"] == "delete_page"
+    assert resp.prompt.payload["affected_books"] == [book.pointer]
+    assert resp.prompt.payload["affected_reminders"] == [rem.pointer]
+    # Page still exists until user clicks Confirm Delete
+    assert svc.library.get_page(page.pointer).pointer == page.pointer
+
+    # Cancel leaves page untouched (0 LLM calls)
+    pid_cancel = resp.prompt.payload["prompt_id"]
+    calls_before = len(mock.recorded_calls)
+    assert svc.respond_to_pending_prompt(pid_cancel, "cancel").status == "dismissed"
+    assert svc.library.get_page(page.pointer).pointer == page.pointer
+    assert len(mock.recorded_calls) == calls_before
+
+    # Second request -> Confirm Delete removes page and cleans up links (0 LLM calls)
+    prompt2, _ = svc.request_delete_page(page.pointer)
+    assert svc.respond_to_pending_prompt(prompt2.id, "confirm_delete").status == "resolved"
+    assert svc.library.list_pages() == []
+    assert svc.library.get_book(book.pointer).pages == []
+    assert svc.reminders.get_reminder(rem.pointer).targets == []
     db.close()

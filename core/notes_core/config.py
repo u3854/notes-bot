@@ -97,6 +97,24 @@ class UpsertConfig(BaseModel):
         ),
     )
     related_limit: int = Field(default=5, ge=1, le=20)
+    similarity_block_threshold: float = Field(
+        default=0.85,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Deterministic dense cosine similarity threshold at or above which creating a new "
+            "Page/Book is blocked and downgraded to ask_user (unless allow_duplicate=True)."
+        ),
+    )
+    keyword_overlap_threshold: float = Field(
+        default=0.75,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Deterministic token Jaccard overlap threshold at or above which creating a new "
+            "Page/Book is blocked and downgraded to ask_user (unless allow_duplicate=True)."
+        ),
+    )
 
 
 class RuntimeSettings(BaseModel):
@@ -107,7 +125,7 @@ class RuntimeSettings(BaseModel):
     llm: LLMConfig = Field(default_factory=LLMConfig)
     embeddings: EmbeddingConfig = Field(default_factory=EmbeddingConfig)
     scheduler_interval_seconds: float = 15.0
-    default_timezone: str = "UTC"
+    default_timezone: str = "local"
 
 
 class AppConfig(BaseModel):
@@ -117,4 +135,4 @@ class AppConfig(BaseModel):
     port: int = Field(default_factory=lambda: int(os.environ.get("NOTES_BOT_PORT", "7420")))
     db_path: Path = Field(default_factory=default_db_path)
     scheduler_enabled: bool = True
-    max_ephemeral_turns: int = 2
+    max_ephemeral_turns: int = 4
