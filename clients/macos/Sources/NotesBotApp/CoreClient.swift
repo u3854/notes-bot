@@ -218,6 +218,21 @@ final class CoreClient: Sendable {
         )
     }
 
+    func updateShelf(
+        pointer: String,
+        name: String? = nil,
+        description: String? = nil
+    ) async throws -> ShelfRecord {
+        var payload: [String: JSONValue] = [:]
+        if let name { payload["name"] = .string(name) }
+        if let description { payload["description"] = .string(description) }
+        return try await request(
+            method: "PATCH",
+            path: "/api/v1/library/shelves/\(pointer)",
+            body: try encodeJSON(payload)
+        )
+    }
+
     func deleteShelf(pointer: String) async throws {
         try await requestNoContent(method: "DELETE", path: "/api/v1/library/shelves/\(pointer)")
     }

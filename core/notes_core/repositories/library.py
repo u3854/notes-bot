@@ -113,11 +113,44 @@ class LibraryRepository:
                     f"Cannot delete non-empty shelf {current.pointer} "
                     f"({active_pages} pages, {active_books} books)."
                 )
+            # Remove any aliases pointing to this shelf so its slug/pointer can be reused.
             conn.execute(
-                "UPDATE shelves SET deleted_at = ?, updated_at = ?, version = version + 1 "
-                "WHERE id = ?",
-                (now, now, current.id),
+                "DELETE FROM pointer_aliases WHERE entity_type = 'shelf' AND entity_id = ?",
+                (current.id,),
             )
+            has_refs = (
+                conn.execute("SELECT 1 FROM pages WHERE shelf_id = ? LIMIT 1", (current.id,))
+                .fetchone()
+                is not None
+                or conn.execute("SELECT 1 FROM books WHERE shelf_id = ? LIMIT 1", (current.id,))
+                .fetchone()
+                is not None
+                or conn.execute("SELECT 1 FROM events WHERE shelf_id = ? LIMIT 1", (current.id,))
+                .fetchone()
+                is not None
+                or conn.execute("SELECT 1 FROM todos WHERE shelf_id = ? LIMIT 1", (current.id,))
+                .fetchone()
+                is not None
+                or conn.execute(
+                    "SELECT 1 FROM reminder_targets "
+                    "WHERE target_type = 'shelf' AND target_id = ? LIMIT 1",
+                    (current.id,),
+                ).fetchone()
+                is not None
+            )
+            if not has_refs:
+                conn.execute("DELETE FROM shelves WHERE id = ?", (current.id,))
+            else:
+                # Preserve FK integrity for soft-deleted history while freeing slug/pointer.
+                tombstone_slug = f"{current.slug}--deleted-{current.id[:8]}"
+                tombstone_pointer = f"shelf:{tombstone_slug}"
+                conn.execute(
+                    "UPDATE shelves "
+                    "SET slug = ?, pointer = ?, deleted_at = ?, updated_at = ?, "
+                    "    version = version + 1 "
+                    "WHERE id = ?",
+                    (tombstone_slug, tombstone_pointer, now, now, current.id),
+                )
 
     # ── Books (curated pointer lists) ─────────────────────────────────────────
 

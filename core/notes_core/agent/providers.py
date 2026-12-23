@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any
@@ -99,6 +100,18 @@ class OpenAICompatibleProvider(LLMProvider):
             }
         return payload
 
+    def _build_headers(self) -> dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        if self.config.api_key:
+            headers["Authorization"] = f"Bearer {self.config.api_key}"
+        return headers
+
+    def _chat_url(self) -> str:
+        return f"{self.config.base_url.rstrip('/')}/chat/completions"
+
+    def _models_url(self) -> str:
+        return f"{self.config.base_url.rstrip('/')}/models"
+
     async def complete(
         self,
         messages: list[dict[str, Any]],
@@ -106,17 +119,19 @@ class OpenAICompatibleProvider(LLMProvider):
         tools: list[dict[str, Any]] | None = None,
         json_schema: dict[str, Any] | None = None,
     ) -> LLMCompletion:
-        base_url = self.config.base_url.rstrip("/")
-        url = f"{base_url}/chat/completions"
-        headers = {"Content-Type": "application/json"}
-        if self.config.api_key:
-            headers["Authorization"] = f"Bearer {self.config.api_key}"
-
+        url = self._chat_url()
+        headers = self._build_headers()
         payload = self.build_payload(messages, tools=tools, json_schema=json_schema)
 
         async with httpx.AsyncClient(timeout=self.config.timeout_seconds) as client:
             resp = await client.post(url, json=payload, headers=headers)
-            resp.raise_for_status()
+            if resp.status_code >= 400:
+                detail = resp.text[:400]
+                raise httpx.HTTPStatusError(
+                    f"LLM API error {resp.status_code} for {url}: {detail}",
+                    request=resp.request,
+                    response=resp,
+                )
             data = resp.json()
 
         choice = data["choices"][0]["message"]
@@ -139,11 +154,9 @@ class OpenAICompatibleProvider(LLMProvider):
         )
 
     async def health_check(self) -> dict[str, Any]:
+        url = self._models_url()
         base_url = self.config.base_url.rstrip("/")
-        url = f"{base_url}/models"
-        headers = {}
-        if self.config.api_key:
-            headers["Authorization"] = f"Bearer {self.config.api_key}"
+        headers = {k: v for k, v in self._build_headers().items() if k != "Content-Type"}
         try:
             async with httpx.AsyncClient(timeout=3.0) as client:
                 resp = await client.get(url, headers=headers)
@@ -154,6 +167,90 @@ class OpenAICompatibleProvider(LLMProvider):
                 }
         except Exception as exc:
             return {"ok": False, "base_url": base_url, "error": str(exc)}
+
+
+class SarvamProvider(OpenAICompatibleProvider):
+    """Sarvam AI Chat Completion V2 provider (`https://api.sarvam.ai/v2`)."""
+
+    DEFAULT_BASE_URL = "https://api.sarvam.ai/v2"
+    DEFAULT_MODEL = "sarvam-105b"
+
+    def _resolved_api_key(self) -> str:
+        raw = (self.config.api_key or "").strip()
+        if raw and raw != "local-no-key":
+            return raw
+        return os.environ.get("SARVAM_API_KEY", "").strip()
+
+    def _resolved_base_url(self) -> str:
+        raw = (self.config.base_url or "").strip().rstrip("/")
+        if not raw or "127.0.0.1" in raw or "localhost" in raw:
+            return self.DEFAULT_BASE_URL
+        return raw
+
+    def _chat_url(self) -> str:
+        return f"{self._resolved_base_url()}/chat/completions"
+
+    def _models_url(self) -> str:
+        return f"{self._resolved_base_url()}/models"
+
+    def _build_headers(self) -> dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        key = self._resolved_api_key()
+        if key:
+            headers["api-subscription-key"] = key
+        return headers
+
+    def build_payload(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        json_schema: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if tools and json_schema is not None:
+            raise ValueError("Cannot send both `tools` and `json_schema` in one request.")
+        model = (self.config.model or "").strip()
+        if not model or model == "local-model":
+            model = self.DEFAULT_MODEL
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "temperature": self.config.temperature,
+            "max_tokens": self.config.max_tokens,
+        }
+        if self.config.top_p is not None:
+            payload["top_p"] = self.config.top_p
+        # Sarvam V2 supports top-level `reasoning_effort`, but rejects llama-server-only
+        # fields (`top_k`, `chat_template_kwargs`, `reasoning_budget`).
+        if self.config.reasoning_effort is not None:
+            payload["reasoning_effort"] = self.config.reasoning_effort
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+        if json_schema is not None:
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "notes_bot_response",
+                    "strict": False,
+                    "schema": json_schema,
+                },
+            }
+        return payload
+
+    async def health_check(self) -> dict[str, Any]:
+        base_url = self._resolved_base_url()
+        if not self._resolved_api_key():
+            return {
+                "ok": False,
+                "base_url": base_url,
+                "provider": "sarvam",
+                "error": "Missing Sarvam API key (set in Settings or SARVAM_API_KEY env var).",
+            }
+        result = await super().health_check()
+        result["base_url"] = base_url
+        result["provider"] = "sarvam"
+        return result
 
 
 class MockLLMProvider(LLMProvider):
@@ -193,4 +290,6 @@ class MockLLMProvider(LLMProvider):
 def build_llm_provider(config: LLMConfig) -> LLMProvider:
     if config.provider == "mock":
         return MockLLMProvider()
+    if config.provider == "sarvam":
+        return SarvamProvider(config)
     return OpenAICompatibleProvider(config)

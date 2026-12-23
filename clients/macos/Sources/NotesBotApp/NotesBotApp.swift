@@ -94,9 +94,17 @@ struct NotesBotApp: App {
             )
             .environment(appState)
         } label: {
-            Image(
-                systemName: appState.pendingPrompts.isEmpty ? "note.text" : "bell.badge.fill"
-            )
+            if appState.pendingPrompts.isEmpty {
+                Image(systemName: "note.text")
+            } else {
+                HStack(spacing: 3) {
+                    Image(systemName: "bell.badge.fill")
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(.orange, .primary)
+                    Text("\(appState.pendingPrompts.count)")
+                        .font(.caption.bold())
+                }
+            }
         }
         .menuBarExtraStyle(.window)
     }

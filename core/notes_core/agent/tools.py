@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import ast
 import operator
+from datetime import UTC, datetime, timedelta, tzinfo
 from typing import TYPE_CHECKING, Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from notes_core.models import RecurrenceRule
+from notes_core.models import RecurrenceRule, format_iso_utc
 from notes_core.service import NotesService
 
 if TYPE_CHECKING:
@@ -52,6 +54,27 @@ def safe_calculate(expression: str) -> float | int:
     return _eval(tree)
 
 
+def _resolve_tz(tz_name: str | None) -> tzinfo:
+    raw = (tz_name or "").strip()
+    if not raw or raw.lower() == "local":
+        return datetime.now().astimezone().tzinfo or UTC
+    try:
+        return ZoneInfo(raw)
+    except ZoneInfoNotFoundError:
+        return UTC
+
+
+def normalize_tool_timestamp(raw: str, tz_name: str | None) -> str:
+    """Parse ISO timestamp; naive values use the user's local timezone and convert to UTC."""
+    cleaned = raw.strip()
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    dt = datetime.fromisoformat(cleaned)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_resolve_tz(tz_name))
+    return format_iso_utc(dt)
+
+
 def _fn(name: str, description: str, properties: dict[str, Any], required: list[str] | None = None):
     return {
         "type": "function",
@@ -71,7 +94,7 @@ def _fn(name: str, description: str, properties: dict[str, Any], required: list[
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     _fn(
         "search_items",
-        "Hybrid keyword + semantic search across Library, Calendar, To-dos, and Reminders.",
+        "Search Library, Calendar, To-dos, Reminders.",
         {
             "query": {"type": "string"},
             "entity_types": {
@@ -81,55 +104,38 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "enum": ["shelf", "book", "page", "event", "todo", "rem"],
                 },
             },
-            "shelf": {"type": "string", "description": "Shelf slug or pointer (e.g. 'work')."},
+            "shelf": {"type": "string"},
             "tags": {"type": "array", "items": {"type": "string"}},
-            "after": {"type": "string", "description": "ISO-8601 UTC lower bound."},
-            "before": {"type": "string", "description": "ISO-8601 UTC upper bound."},
+            "after": {"type": "string"},
+            "before": {"type": "string"},
             "limit": {"type": "integer", "default": 10},
         },
         required=["query"],
     ),
     _fn(
         "get_item",
-        "Fetch full details of a stored item by readable pointer (e.g. 'page:work/ffmpeg-embed').",
+        "Get full item by pointer.",
         {"pointer": {"type": "string"}},
         required=["pointer"],
     ),
-    _fn(
-        "list_shelves",
-        "List all user-defined shelves.",
-        {},
-    ),
-    _fn(
-        "list_books",
-        "List curated books, optionally filtered by shelf.",
-        {"shelf": {"type": "string"}},
-    ),
+    _fn("list_shelves", "List shelves.", {}),
+    _fn("list_books", "List books (optional shelf).", {"shelf": {"type": "string"}}),
     _fn(
         "upsert_page",
-        "Save or update an atomic Page via UpsertAgent (searches closely related pages first). "
-        "ONLY call when user explicitly asked to save/remember a note.",
+        "Save/update Page (explicit request only).",
         {
             "shelf": {"type": "string"},
             "title": {"type": "string"},
             "body": {"type": "string"},
             "tags": {"type": "array", "items": {"type": "string"}},
-            "target_pointer": {
-                "type": "string",
-                "description": "Optional explicit existing page pointer to update directly.",
-            },
-            "allow_duplicate": {
-                "type": "boolean",
-                "default": False,
-                "description": "Set true ONLY after user confirms saving a new copy.",
-            },
+            "target_pointer": {"type": "string"},
+            "allow_duplicate": {"type": "boolean", "default": False},
         },
         required=["shelf", "title", "body"],
     ),
     _fn(
         "upsert_book",
-        "Create or update a curated Book via UpsertAgent (searches closely related books first). "
-        "ONLY call when user explicitly asked to create/update a book.",
+        "Create/update Book (explicit request only).",
         {
             "shelf": {"type": "string"},
             "title": {"type": "string"},
@@ -142,14 +148,13 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     ),
     _fn(
         "request_delete_page",
-        "Start deletion of an existing Page by pointer. Does NOT delete immediately; creates a "
-        "mechanical confirmation prompt for the user. ONLY call when explicitly asked to delete.",
+        "Queue delete confirmation prompt for a Page.",
         {"pointer": {"type": "string"}},
         required=["pointer"],
     ),
     _fn(
         "add_page_to_book",
-        "Link an existing Page pointer into an existing Book (user-approved or explicit command).",
+        "Link existing Page to Book (explicit only; never invent pointers).",
         {
             "book_pointer": {"type": "string"},
             "page_pointer": {"type": "string"},
@@ -159,14 +164,13 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     ),
     _fn(
         "create_event",
-        "Create a Calendar event (no built-in reminder). ONLY call when user explicitly asks "
-        "to add/schedule a calendar event.",
+        "Create Calendar event (local ISO without 'Z', no reminder).",
         {
             "title": {"type": "string"},
-            "start_at": {"type": "string", "description": "ISO-8601 timestamp."},
+            "start_at": {"type": "string"},
             "end_at": {"type": "string"},
             "description": {"type": "string"},
-            "timezone": {"type": "string", "default": "UTC"},
+            "timezone": {"type": "string"},
             "recurrence": {"type": "object"},
             "tags": {"type": "array", "items": {"type": "string"}},
             "shelf": {"type": "string"},
@@ -175,7 +179,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     ),
     _fn(
         "update_event",
-        "Update an existing Calendar event by pointer.",
+        "Update Calendar event.",
         {
             "pointer": {"type": "string"},
             "title": {"type": "string"},
@@ -189,7 +193,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     ),
     _fn(
         "resolve_event_occurrence",
-        "Close, skip, or reschedule a recurring event occurrence.",
+        "Close/skip/reschedule event occurrence.",
         {
             "occurrence_id": {"type": "string"},
             "action": {"type": "string", "enum": ["closed", "skipped", "rescheduled"]},
@@ -199,8 +203,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     ),
     _fn(
         "create_todo",
-        "Create a To-do task. ONLY call when user explicitly asks to add a to-do or task; "
-        "do NOT call for ordinary notes/commands.",
+        "Create To-do (explicit request only).",
         {
             "title": {"type": "string"},
             "notes": {"type": "string"},
@@ -212,7 +215,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     ),
     _fn(
         "update_todo",
-        "Update an existing To-do by pointer.",
+        "Update To-do.",
         {
             "pointer": {"type": "string"},
             "title": {"type": "string"},
@@ -226,26 +229,26 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     ),
     _fn(
         "complete_todo",
-        "Mark a To-do as done by pointer.",
+        "Mark To-do done.",
         {"pointer": {"type": "string"}},
         required=["pointer"],
     ),
     _fn(
         "create_reminder",
-        "Create an independent Reminder pointing to 0 or more entity pointers. ONLY call when "
-        "user explicitly asks to be reminded at a specific time/date; NEVER call when merely "
-        "saving a note.",
+        "Create standalone Reminder. Use delay_minutes for relative times; "
+        "local ISO without 'Z' for clock times. Omit targets unless asked.",
         {
             "message": {"type": "string"},
-            "trigger_at": {"type": "string", "description": "ISO-8601 UTC trigger time."},
+            "delay_minutes": {"type": "integer", "minimum": 1},
+            "trigger_at": {"type": "string"},
             "recurrence": {"type": "object"},
             "targets": {"type": "array", "items": {"type": "string"}},
         },
-        required=["message", "trigger_at"],
+        required=["message"],
     ),
     _fn(
         "update_reminder",
-        "Update an existing Reminder by pointer.",
+        "Update Reminder.",
         {
             "pointer": {"type": "string"},
             "message": {"type": "string"},
@@ -257,13 +260,13 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     ),
     _fn(
         "dismiss_reminder",
-        "Dismiss a Reminder by pointer.",
+        "Dismiss Reminder.",
         {"pointer": {"type": "string"}},
         required=["pointer"],
     ),
     _fn(
         "calculate",
-        "Safely evaluate basic arithmetic expressions.",
+        "Evaluate arithmetic.",
         {"expression": {"type": "string"}},
         required=["expression"],
     ),
@@ -277,7 +280,13 @@ class ToolDispatcher:
         self.service = service
         self.upsert_agent = upsert_agent
 
-    async def adispatch(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    async def adispatch(
+        self,
+        name: str,
+        args: dict[str, Any],
+        *,
+        trace_entries: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         """Async dispatch supporting sub-agent tools (`upsert_page`, `upsert_book`)."""
         if self.upsert_agent is not None:
             try:
@@ -289,6 +298,7 @@ class ToolDispatcher:
                         tags=args.get("tags"),
                         target_pointer=args.get("target_pointer"),
                         allow_duplicate=bool(args.get("allow_duplicate", False)),
+                        trace_entries=trace_entries,
                     )
                 if name == "upsert_book":
                     return await self.upsert_agent.upsert_book(
@@ -298,6 +308,7 @@ class ToolDispatcher:
                         initial_pages=args.get("initial_pages"),
                         allow_cross_shelf=bool(args.get("allow_cross_shelf", False)),
                         allow_duplicate=bool(args.get("allow_duplicate", False)),
+                        trace_entries=trace_entries,
                     )
             except Exception as exc:
                 return {"ok": False, "error": str(exc)}
@@ -418,7 +429,10 @@ class ToolDispatcher:
         return book.model_dump()
 
     def _tool_create_event(self, args: dict[str, Any]) -> dict[str, Any]:
-        existing = self.service.calendar.find_exact_event(args["title"], args["start_at"])
+        tz_name = self.service.get_settings().default_timezone
+        start_iso = normalize_tool_timestamp(args["start_at"], tz_name)
+        end_iso = normalize_tool_timestamp(args["end_at"], tz_name) if args.get("end_at") else None
+        existing = self.service.calendar.find_exact_event(args["title"], start_iso)
         if existing is not None:
             return {
                 "__tool_response__": {
@@ -430,10 +444,10 @@ class ToolDispatcher:
         rec = RecurrenceRule.model_validate(args["recurrence"]) if args.get("recurrence") else None
         event = self.service.create_event(
             title=args["title"],
-            start_at=args["start_at"],
-            end_at=args.get("end_at"),
+            start_at=start_iso,
+            end_at=end_iso,
             description=args.get("description", ""),
-            timezone=args.get("timezone", "UTC"),
+            timezone=args.get("timezone", tz_name),
             recurrence=rec,
             tags=args.get("tags"),
             shelf=args.get("shelf"),
@@ -441,12 +455,19 @@ class ToolDispatcher:
         return event.model_dump()
 
     def _tool_update_event(self, args: dict[str, Any]) -> dict[str, Any]:
+        tz_name = self.service.get_settings().default_timezone
         event = self.service.update_event(
             args["pointer"],
             title=args.get("title"),
             description=args.get("description"),
-            start_at=args.get("start_at"),
-            end_at=args.get("end_at"),
+            start_at=(
+                normalize_tool_timestamp(args["start_at"], tz_name)
+                if args.get("start_at")
+                else None
+            ),
+            end_at=(
+                normalize_tool_timestamp(args["end_at"], tz_name) if args.get("end_at") else None
+            ),
             tags=args.get("tags"),
             shelf=args.get("shelf"),
         )
@@ -496,9 +517,17 @@ class ToolDispatcher:
         return todo.model_dump()
 
     def _tool_create_reminder(self, args: dict[str, Any]) -> dict[str, Any]:
-        existing = self.service.reminders.find_exact_active_reminder(
-            args["message"], args["trigger_at"]
-        )
+        tz_name = self.service.get_settings().default_timezone
+        delay = args.get("delay_minutes")
+        if delay is not None:
+            mins = max(1, int(delay))
+            trig_iso = format_iso_utc(datetime.now(UTC) + timedelta(minutes=mins))
+        elif args.get("trigger_at"):
+            trig_iso = normalize_tool_timestamp(args["trigger_at"], tz_name)
+        else:
+            raise ValueError("Provide either delay_minutes or trigger_at.")
+
+        existing = self.service.reminders.find_exact_active_reminder(args["message"], trig_iso)
         if existing is not None:
             return {
                 "__tool_response__": {
@@ -510,17 +539,22 @@ class ToolDispatcher:
         rec = RecurrenceRule.model_validate(args["recurrence"]) if args.get("recurrence") else None
         rem = self.service.create_reminder(
             message=args["message"],
-            trigger_at=args["trigger_at"],
+            trigger_at=trig_iso,
             recurrence=rec,
             targets=args.get("targets"),
         )
         return rem.model_dump()
 
     def _tool_update_reminder(self, args: dict[str, Any]) -> dict[str, Any]:
+        tz_name = self.service.get_settings().default_timezone
         rem = self.service.update_reminder(
             args["pointer"],
             message=args.get("message"),
-            trigger_at=args.get("trigger_at"),
+            trigger_at=(
+                normalize_tool_timestamp(args["trigger_at"], tz_name)
+                if args.get("trigger_at")
+                else None
+            ),
             status=args.get("status"),
             targets=args.get("targets"),
         )

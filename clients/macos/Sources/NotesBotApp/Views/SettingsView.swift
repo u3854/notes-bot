@@ -12,8 +12,12 @@ struct SettingsView: View {
     @State private var simThreshold = 0.85
     @State private var kwThreshold = 0.75
 
+    @State private var llmProvider = "openai_compatible"
     @State private var llmBaseURL = "http://127.0.0.1:9931/v1"
+    @State private var llmAPIKey = ""
     @State private var llmModel = "local-model"
+    @State private var llmTemperature = 1.0
+    @State private var llmMaxTokens = 1024
     @State private var reasoningEffort = "none"
     @State private var reasoningBudget = 512
 
@@ -65,16 +69,79 @@ struct SettingsView: View {
                 }
             }
 
-            Section("LLM (llama-server / OpenAI-compatible)") {
+            Section("LLM Provider") {
+                Picker("Provider", selection: $llmProvider) {
+                    Text("Local llama-server / OpenAI-compatible").tag("openai_compatible")
+                    Text("Sarvam AI (V2 API)").tag("sarvam")
+                }
+                .onChange(of: llmProvider) { oldVal, newVal in
+                    guard oldVal != newVal else { return }
+                    if newVal == "sarvam" {
+                        if llmBaseURL.contains("127.0.0.1") || llmBaseURL.contains("localhost") || llmBaseURL.isEmpty {
+                            llmBaseURL = "https://api.sarvam.ai/v2"
+                        }
+                        if llmModel == "local-model" || llmModel.isEmpty {
+                            llmModel = "sarvam-105b"
+                        }
+                        if llmAPIKey == "local-no-key" {
+                            llmAPIKey = ""
+                        }
+                        if llmMaxTokens < 1024 {
+                            llmMaxTokens = 1024
+                        }
+                    } else if newVal == "openai_compatible" {
+                        if llmBaseURL.contains("api.sarvam.ai") {
+                            llmBaseURL = "http://127.0.0.1:9931/v1"
+                        }
+                        if llmModel.hasPrefix("sarvam-") {
+                            llmModel = "local-model"
+                        }
+                    }
+                }
+
                 TextField("Base URL", text: $llmBaseURL)
-                TextField("Model", text: $llmModel)
+                if llmProvider == "sarvam" {
+                    SecureField("Sarvam API Key (or set SARVAM_API_KEY env)", text: $llmAPIKey)
+                    TextField("Model", text: $llmModel)
+                    HStack(spacing: 8) {
+                        Button("sarvam-105b") { llmModel = "sarvam-105b" }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        Button("sarvam-105b-conversations") { llmModel = "sarvam-105b-conversations" }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        Button("gemma4") { llmModel = "gemma4" }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                    }
+                } else {
+                    SecureField("API Key (optional for local)", text: $llmAPIKey)
+                    TextField("Model", text: $llmModel)
+                }
+
                 Picker("Reasoning effort", selection: $reasoningEffort) {
-                    Text("None (fastest / default)").tag("none")
+                    Text("None (fastest)").tag("none")
                     Text("Low").tag("low")
                     Text("Medium").tag("medium")
                     Text("High").tag("high")
                 }
-                Stepper("Reasoning budget: \(reasoningBudget)", value: $reasoningBudget, in: 0...4096, step: 128)
+                if llmProvider == "openai_compatible" {
+                    Stepper("Reasoning budget: \(reasoningBudget)", value: $reasoningBudget, in: 0...4096, step: 128)
+                }
+                Stepper("Max tokens: \(llmMaxTokens)", value: $llmMaxTokens, in: 256...8192, step: 256)
+                HStack {
+                    Text("Temperature")
+                    Spacer()
+                    Text(String(format: "%.2f", llmTemperature))
+                        .monospacedDigit()
+                    Slider(value: $llmTemperature, in: 0.0...1.5, step: 0.05)
+                        .frame(width: 180)
+                }
+                if llmProvider == "sarvam", let err = appState.health?.llm["error"]?.stringValue {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
             }
 
             Section("Time & Date Context") {
@@ -124,8 +191,12 @@ struct SettingsView: View {
         autoUpdateExisting = s.upsert.autoUpdateExisting
         simThreshold = s.upsert.similarityBlockThreshold
         kwThreshold = s.upsert.keywordOverlapThreshold
+        llmProvider = s.llm.provider
         llmBaseURL = s.llm.baseURL
+        llmAPIKey = s.llm.apiKey == "local-no-key" ? "" : s.llm.apiKey
         llmModel = s.llm.model
+        llmTemperature = s.llm.temperature
+        llmMaxTokens = s.llm.maxTokens
         reasoningEffort = s.llm.reasoningEffort ?? "none"
         reasoningBudget = s.llm.reasoningBudget ?? 512
         embeddingProvider = s.embeddings.provider
@@ -145,8 +216,13 @@ struct SettingsView: View {
                 "keyword_overlap_threshold": .double(kwThreshold)
             ]),
             "llm": .object([
+                "provider": .string(llmProvider),
                 "base_url": .string(llmBaseURL),
+                "api_key": .string(llmAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "local-no-key" : llmAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)),
                 "model": .string(llmModel),
+                "temperature": .double(llmTemperature),
+                "max_tokens": .int(llmMaxTokens),
+                "use_chat_template_kwargs": .bool(llmProvider == "openai_compatible"),
                 "reasoning_effort": .string(reasoningEffort),
                 "reasoning_budget": .int(reasoningBudget)
             ]),

@@ -208,6 +208,9 @@ async def test_upsert_book_conservative_overlap_and_orchestrator_wiring(tmp_path
     assert resp.prompt.payload["action"] == "upsert_book"
     assert resp.prompt.payload.get("prompt_id") is not None
     assert len(svc.library.list_books()) == 1
+    assert any(t.agent_id == "main" and t.tool == "upsert_book" for t in resp.trace)
+    assert any(t.agent_id == "upsert" and t.tool == "search_related" for t in resp.trace)
+    assert any(t.agent_id == "upsert" and t.tool == "decide" for t in resp.trace)
 
     # Confirming mechanically via pending_prompts links the page with zero LLM calls
     calls_before = len(mock.recorded_calls)

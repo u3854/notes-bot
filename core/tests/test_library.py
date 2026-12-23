@@ -21,6 +21,18 @@ def test_shelf_non_empty_delete_blocked(tmp_path):
     svc.delete_page(page.pointer)
     svc.delete_shelf("shelf:work")
     assert svc.library.list_shelves() == []
+
+    # Recreating a shelf with the same name reuses shelf:work (not shelf:work-2)
+    recreated = svc.create_shelf("Work", description="Fresh work shelf")
+    assert recreated.pointer == "shelf:work"
+    assert recreated.slug == "work"
+
+    # Deleting a completely unused shelf hard-deletes it from the DB
+    svc.create_shelf("Temp")
+    svc.delete_shelf("shelf:temp")
+    with db.connection() as conn:
+        row = conn.execute("SELECT id FROM shelves WHERE slug = 'temp'").fetchone()
+    assert row is None
     db.close()
 
 

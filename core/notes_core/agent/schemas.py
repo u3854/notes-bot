@@ -64,6 +64,18 @@ class OutputItem(BaseModel):
     meta: dict[str, Any] = Field(default_factory=dict)
 
 
+class ToolTraceEntry(BaseModel):
+    """Deterministic trace of one tool or sub-agent step during a turn (not LLM-generated)."""
+
+    agent_id: str = "main"
+    tool: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    ok: bool = True
+    action: str | None = None
+    summary: str = ""
+    duration_ms: int = 0
+
+
 class AgentResponse(BaseModel):
     """Fixed top-level schema returned by the main agent to every client UI."""
 
@@ -86,6 +98,10 @@ class AgentResponse(BaseModel):
         default_factory=list,
         description="Primary content: structured cards for items retrieved or created by tools.",
     )
+    trace: list[ToolTraceEntry] = Field(
+        default_factory=list,
+        description="Optional server-populated tool execution trace.",
+    )
 
 
 def get_allowed_prompt_kinds(toggles: SuggestionToggles) -> list[str]:
@@ -102,6 +118,10 @@ def get_allowed_prompt_kinds(toggles: SuggestionToggles) -> list[str]:
 def build_response_schema(toggles: SuggestionToggles) -> dict[str, Any]:
     """Generate JSON Schema with disabled `suggest_*` prompt kinds removed structurally."""
     schema = copy.deepcopy(AgentResponse.model_json_schema())
+    # Never ask the LLM to generate or hallucinate `trace`; it is populated deterministically.
+    props = schema.get("properties")
+    if isinstance(props, dict):
+        props.pop("trace", None)
     allowed = get_allowed_prompt_kinds(toggles)
     prompt_def = schema.get("$defs", {}).get("AgentPrompt")
     if prompt_def and "properties" in prompt_def and "kind" in prompt_def["properties"]:

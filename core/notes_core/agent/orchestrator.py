@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from collections import deque
 from datetime import UTC, datetime, tzinfo
 from typing import Any
@@ -17,10 +18,12 @@ from notes_core.agent.schemas import (
     AgentResponse,
     OutputItem,
     PromptOption,
+    ToolTraceEntry,
     build_response_schema,
     enforce_suggestion_toggles,
     get_allowed_prompt_kinds,
 )
+from notes_core.agent.tool_router import ToolRouter
 from notes_core.agent.tools import TOOL_DEFINITIONS, ToolDispatcher
 from notes_core.agent.upsert_agent import UpsertAgent
 from notes_core.config import SuggestionToggles
@@ -29,6 +32,27 @@ from notes_core.service import NotesService
 
 logger = logging.getLogger(__name__)
 MAX_TOOL_ITERATIONS = 5
+
+# Single-step mutating/compute tools: stop the tool loop after the iteration succeeds
+# so small local models don't wander into unrelated follow-up calls.
+TERMINAL_TOOLS: frozenset[str] = frozenset(
+    {
+        "upsert_page",
+        "upsert_book",
+        "request_delete_page",
+        "add_page_to_book",
+        "create_event",
+        "update_event",
+        "resolve_event_occurrence",
+        "create_todo",
+        "update_todo",
+        "complete_todo",
+        "create_reminder",
+        "update_reminder",
+        "dismiss_reminder",
+        "calculate",
+    }
+)
 
 
 def _resolve_timezone(tz_name: str | None) -> tuple[tzinfo, str]:
@@ -77,9 +101,13 @@ def build_system_prompt(
         "event:<YYYY-MM-DD>/<slug> (no reminders), todo:<scope>/<slug>, "
         "rem:<YYYY-MM-DD>/<slug>.\n"
         "Strict rules:\n"
-        "- Interpret relative dates/times ('tomorrow 9 AM', 'next Monday') in the user's "
-        "local timezone above and convert to ISO-8601 UTC when calling tools.\n"
-        "- Do ONLY what was asked; stop after it succeeds.\n"
+        "- For relative reminders ('in 10 minutes', 'in 2 hours'), pass delay_minutes "
+        "to create_reminder instead of trigger_at.\n"
+        "- For wall-clock dates/times ('tomorrow 9 AM', 'next Monday'), pass local ISO time "
+        "in the user's timezone WITHOUT 'Z' (or with offset) — NEVER put 'Z' on a local time.\n"
+        "- Do ONLY what was asked; once it succeeds, respond immediately with NO more tool calls.\n"
+        "- NEVER search, list books/shelves, or link pages unless the user explicitly asked to "
+        "find or link an existing item.\n"
         "- ONLY call upsert_page/upsert_book/request_delete_page/create_todo/"
         "create_reminder/create_event when explicitly asked.\n"
         "- Use upsert_page for both saving new pages and updating existing ones "
@@ -95,7 +123,8 @@ def build_system_prompt(
         "Never repeat note bodies/commands in `response`.\n"
         "- Set `prompt` to null unless a user choice is needed.\n"
         f"- Allowed prompt.kind: {allowed_kinds}.\n"
-        "Respond strictly with JSON matching the schema."
+        "When the tool result(s) answer the request, STOP calling tools and reply with one "
+        "short plain sentence (e.g. 'Done.')."
     )
 
 
@@ -109,12 +138,15 @@ class AgentOrchestrator:
         provider: LLMProvider | None = None,
         hub: EventHub | None = None,
         max_ephemeral_turns: int = 4,
+        max_tool_iterations: int = MAX_TOOL_ITERATIONS,
     ) -> None:
         self.service = service
         self._explicit_provider = provider
         self.hub = hub
+        self.max_tool_iterations = max(1, max_tool_iterations)
         self.upsert_agent = UpsertAgent(service, provider_getter=self._get_provider)
         self.dispatcher = ToolDispatcher(service, upsert_agent=self.upsert_agent)
+        self.tool_router = ToolRouter(lambda: self.service.search_index.embedding_provider)
         self._history: deque[dict[str, str]] = deque(maxlen=max_ephemeral_turns * 2)
 
     def clear_ephemeral_history(self) -> None:
@@ -145,14 +177,16 @@ class AgentOrchestrator:
             {"role": "user", "content": user_message},
         ]
 
+        selected_tools = self.tool_router.select_tools(user_message)
         final_content: str | None = None
         turn_tool_results: list[dict[str, Any]] = []
-        for _ in range(MAX_TOOL_ITERATIONS):
+        turn_trace: list[ToolTraceEntry] = []
+        for _ in range(self.max_tool_iterations):
             # Never combine `tools` and `json_schema` in the same request —
             # llama-server rejects requests that supply both together.
             completion = await provider.complete(
                 messages,
-                tools=TOOL_DEFINITIONS,
+                tools=selected_tools,
                 json_schema=None,
             )
             if not completion.tool_calls:
@@ -176,27 +210,58 @@ class AgentOrchestrator:
             }
             messages.append(assistant_tool_msg)
 
+            all_terminal_ok = True
             for tc in completion.tool_calls:
-                logger.info("Agent tool call: %s(%s)", tc.name, tc.arguments)
-                tool_result = await self.dispatcher.adispatch(tc.name, tc.arguments)
+                logger.info("Agent tool call: [main] %s(%s)", tc.name, tc.arguments)
+                sub_trace: list[dict[str, Any]] = []
+                t0 = time.perf_counter()
+                tool_result = await self.dispatcher.adispatch(
+                    tc.name, tc.arguments, trace_entries=sub_trace
+                )
+                duration_ms = int((time.perf_counter() - t0) * 1000)
                 logger.info(
-                    "Agent tool result: %s -> ok=%s action=%s",
+                    "Agent tool result: [main] %s -> ok=%s action=%s (%dms)",
                     tc.name,
                     tool_result.get("ok"),
                     tool_result.get("action"),
+                    duration_ms,
                 )
                 turn_tool_results.append({"tool": tc.name, "output": tool_result})
+                turn_trace.append(
+                    _build_trace_entry(
+                        tc.name, tc.arguments, tool_result, duration_ms, agent_id="main"
+                    )
+                )
+                for st in sub_trace:
+                    turn_trace.append(ToolTraceEntry.model_validate(st))
                 messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": tc.id,
-                        "content": json.dumps(tool_result),
+                        "content": json.dumps(_compact_tool_result_for_llm(tool_result)),
                     }
                 )
+                if tc.name not in TERMINAL_TOOLS or not (
+                    tool_result.get("ok") or tool_result.get("conflict")
+                ):
+                    all_terminal_ok = False
+
+            if all_terminal_ok:
+                break
 
         # If the model already emitted valid schema JSON on exit, skip an extra round-trip.
         parsed = _try_parse_agent_response(final_content) if final_content else None
-        if parsed is None:
+        has_proactive_toggles = (
+            toggles.suggest_save_note
+            or toggles.suggest_new_book
+            or toggles.suggest_new_shelf
+        )
+        if parsed is None and not has_proactive_toggles:
+            # All cards & confirm_action prompts are backfilled deterministically from
+            # turn_tool_results, so when proactive suggestion toggles are off we skip
+            # the extra Phase B schema round-trip (~1K tokens + 1 latency hop).
+            parsed = _parse_agent_response(final_content or "", turn_tool_results)
+        elif parsed is None:
             # Lean formatting prompt (no redundant history or tool schemas) to fit 4K contexts.
             format_context = {
                 "user_request": user_message,
@@ -221,12 +286,18 @@ class AgentOrchestrator:
                 tools=None,
                 json_schema=schema,
             )
-            parsed = _parse_agent_response(completion.content or "")
+            parsed = _parse_agent_response(completion.content or "", turn_tool_results)
+        elif _looks_like_json_leak(parsed.response):
+            parsed = parsed.model_copy(
+                update={"response": _summarize_tool_results(turn_tool_results)}
+            )
 
         enforced = enforce_suggestion_toggles(parsed, toggles)
+        enforced = _strip_hallucinated_tool_cards(enforced)
         enforced = _backfill_from_tool_results(
             enforced, turn_tool_results, service=self.service, hub=self.hub
         )
+        enforced = enforced.model_copy(update={"trace": turn_trace})
 
         # Keep compact ephemeral window in RAM only (never written to Library)
         ptrs = [item.pointer for item in enforced.output if item.pointer]
@@ -236,6 +307,27 @@ class AgentOrchestrator:
         self._history.append({"role": "user", "content": user_message})
         self._history.append({"role": "assistant", "content": compact_reply})
         return enforced
+
+
+_TOOL_NAMES: frozenset[str] = frozenset(t["function"]["name"] for t in TOOL_DEFINITIONS)
+
+
+def _strip_hallucinated_tool_cards(resp: AgentResponse) -> AgentResponse:
+    """Drop fake `command_snippet` cards where the LLM echoed a tool name (e.g. `search_items`)."""
+    if not resp.output:
+        return resp
+    cleaned = [
+        item
+        for item in resp.output
+        if not (
+            item.pointer is None
+            and item.kind == "command_snippet"
+            and (item.title.strip() in _TOOL_NAMES or item.body.strip() in _TOOL_NAMES)
+        )
+    ]
+    if len(cleaned) == len(resp.output):
+        return resp
+    return resp.model_copy(update={"output": cleaned})
 
 
 def _strip_code_fences(raw_text: str) -> str:
@@ -250,32 +342,160 @@ def _strip_code_fences(raw_text: str) -> str:
     return cleaned
 
 
+def _looks_like_json_leak(text: str) -> bool:
+    s = text.strip()
+    if not s:
+        return False
+    return (
+        s.startswith("{")
+        or s.startswith("[")
+        or '"prompt"' in s
+        or '"output"' in s
+        or '"kind"' in s
+        or '"response"' in s
+    )
+
+
+def _extract_json_object(raw_text: str) -> str | None:
+    start = raw_text.find("{")
+    end = raw_text.rfind("}")
+    if start != -1 and end > start:
+        return raw_text[start : end + 1]
+    return None
+
+
+def _summarize_tool_results(turn_tool_results: list[dict[str, Any]]) -> str:
+    if not turn_tool_results:
+        return "Done."
+    last = turn_tool_results[-1]
+    tool = last.get("tool", "")
+    out = last.get("output") or {}
+    if out.get("conflict"):
+        return "Confirm action."
+    if tool == "create_reminder" and out.get("ok"):
+        return "Reminder set."
+    if tool == "create_event" and out.get("ok"):
+        return "Event added."
+    if tool == "create_todo" and out.get("ok"):
+        return "To-do added."
+    if tool == "complete_todo" and out.get("ok"):
+        return "Marked done."
+    if tool == "upsert_page" and out.get("ok"):
+        if out.get("action") == "noop":
+            return "Already saved."
+        if out.get("action") == "update_existing":
+            return "Updated."
+        return "Saved."
+    if tool == "upsert_book" and out.get("ok"):
+        return "Book updated." if out.get("action") == "update_existing" else "Book saved."
+    if tool == "request_delete_page" and out.get("ok"):
+        return "Confirm deletion."
+    if tool == "calculate" and out.get("ok"):
+        val = (out.get("result") or {}).get("value")
+        return f"{val}." if val is not None else "Calculated."
+    if tool == "search_items" and out.get("ok"):
+        count = len(out.get("result") or [])
+        return f"Found {count} item(s)."
+    return "Done."
+
+
+def _compact_tool_result_for_llm(tool_result: dict[str, Any]) -> dict[str, Any]:
+    """Strip empty optional fields (e.g. `targets: []`) so models aren't baited to fill them."""
+    compact = dict(tool_result)
+    res = compact.get("result")
+    if isinstance(res, dict):
+        cleaned = {
+            k: v
+            for k, v in res.items()
+            if not (v is None or v == [] or v == "")
+        }
+        compact["result"] = cleaned
+    return compact
+
+
+def _build_trace_entry(
+    tool_name: str,
+    arguments: dict[str, Any],
+    result: dict[str, Any],
+    duration_ms: int,
+    *,
+    agent_id: str = "main",
+) -> ToolTraceEntry:
+    summary = ""
+    res_obj = result.get("result")
+    if isinstance(res_obj, dict) and isinstance(res_obj.get("pointer"), str):
+        summary = res_obj["pointer"]
+    elif isinstance(res_obj, list):
+        summary = f"{len(res_obj)} result(s)"
+    elif result.get("existing_pointer"):
+        summary = f"conflict: {result['existing_pointer']}"
+    elif result.get("error"):
+        summary = str(result["error"])[:80]
+    elif tool_name == "request_delete_page":
+        summary = str((result.get("impact") or {}).get("pointer", ""))
+    elif tool_name == "calculate" and isinstance(res_obj, dict):
+        summary = f"{res_obj.get('expression')} = {res_obj.get('value')}"
+    return ToolTraceEntry(
+        agent_id=agent_id,
+        tool=tool_name,
+        arguments=arguments,
+        ok=bool(result.get("ok")),
+        action=result.get("action"),
+        summary=summary,
+        duration_ms=duration_ms,
+    )
+
+
 def _try_parse_agent_response(raw_text: str) -> AgentResponse | None:
     cleaned = _strip_code_fences(raw_text)
     if not cleaned:
         return None
-    try:
-        data = json.loads(cleaned)
-        if not isinstance(data, dict) or "response" not in data:
-            return None
-        return AgentResponse.model_validate(data)
-    except (json.JSONDecodeError, ValidationError):
-        return None
+    candidates = [cleaned]
+    extracted = _extract_json_object(cleaned)
+    if extracted and extracted != cleaned:
+        candidates.append(extracted)
+    for cand in candidates:
+        try:
+            data = json.loads(cand)
+            if not isinstance(data, dict) or "response" not in data:
+                continue
+            return AgentResponse.model_validate(data)
+        except (json.JSONDecodeError, ValidationError):
+            continue
+    return None
 
 
-def _parse_agent_response(raw_text: str) -> AgentResponse:
+def _parse_agent_response(
+    raw_text: str,
+    turn_tool_results: list[dict[str, Any]] | None = None,
+) -> AgentResponse:
     parsed = _try_parse_agent_response(raw_text)
     if parsed is not None:
+        if _looks_like_json_leak(parsed.response):
+            return parsed.model_copy(
+                update={"response": _summarize_tool_results(turn_tool_results or [])}
+            )
         return parsed
     cleaned = _strip_code_fences(raw_text)
-    fallback = cleaned or "Done."
-    if len(fallback) > 120:
-        fallback = fallback[:117].rstrip() + "..."
+    if not cleaned or _looks_like_json_leak(cleaned):
+        fallback = _summarize_tool_results(turn_tool_results or [])
+    else:
+        fallback = cleaned
+        if len(fallback) > 120:
+            fallback = fallback[:117].rstrip() + "..."
     return AgentResponse(
         response=fallback,
         prompt=None,
         output=[],
     )
+
+
+_LOOKUP_TOOLS: frozenset[str] = frozenset(
+    {"search_items", "get_item", "list_shelves", "list_books"}
+)
+_NO_CARD_TOOLS: frozenset[str] = frozenset(
+    {"dismiss_reminder", "complete_todo", "resolve_event_occurrence", "request_delete_page"}
+)
 
 
 def _backfill_from_tool_results(
@@ -288,6 +508,13 @@ def _backfill_from_tool_results(
     """Deterministically attach structured cards and persisted confirm_action prompts."""
     existing_pointers = {item.pointer for item in resp.output if item.pointer}
     has_calc = any(item.kind == "calculation_result" for item in resp.output)
+    has_non_lookup = any(
+        e.get("tool") not in _LOOKUP_TOOLS and (e.get("output") or {}).get("ok")
+        for e in turn_tool_results
+    )
+    only_no_card_actions = has_non_lookup and all(
+        e.get("tool") in (_LOOKUP_TOOLS | _NO_CARD_TOOLS) for e in turn_tool_results
+    )
     additions: list[OutputItem] = []
     prompt = resp.prompt
 
@@ -358,7 +585,29 @@ def _backfill_from_tool_results(
 
         if not payload.get("ok"):
             continue
+        # Don't show cards for dismissed/completed/resolved/delete-request actions,
+        # and don't show intermediate lookup hits when a mutation tool ran in the same turn.
+        if tool_name in _NO_CARD_TOOLS or (has_non_lookup and tool_name in _LOOKUP_TOOLS):
+            continue
         result = payload.get("result")
+        if isinstance(result, list):
+            for entry_item in result[:10]:
+                if not isinstance(entry_item, dict):
+                    continue
+                ptr = entry_item.get("pointer")
+                if not isinstance(ptr, str) or ptr in existing_pointers:
+                    continue
+                entity_data = entry_item
+                if service is not None and tool_name == "search_items":
+                    try:
+                        entity_data = service.get_entity_dict(ptr)
+                    except Exception:
+                        entity_data = entry_item
+                card = _entity_dict_to_card(entity_data) or _search_hit_to_card(entry_item)
+                if card is not None:
+                    additions.append(card)
+                    existing_pointers.add(ptr)
+            continue
         if not isinstance(result, dict):
             continue
 
@@ -382,6 +631,9 @@ def _backfill_from_tool_results(
             additions.append(card)
             existing_pointers.add(ptr)
 
+    if only_no_card_actions:
+        return resp.model_copy(update={"output": [], "prompt": prompt})
+
     if not additions and prompt is resp.prompt:
         return resp
     return resp.model_copy(
@@ -392,6 +644,39 @@ def _backfill_from_tool_results(
     )
 
 
+def _search_hit_to_card(hit: dict[str, Any]) -> OutputItem | None:
+    ptr = hit.get("pointer")
+    if not isinstance(ptr, str):
+        return None
+    title = str(hit.get("title") or hit.get("name") or ptr)
+    body = str(hit.get("snippet") or hit.get("description") or "")
+    temporal = hit.get("temporal_at")
+    meta: dict[str, Any] = {}
+    if ptr.startswith("page:"):
+        return OutputItem(kind="page_card", pointer=ptr, title=title, body=body, meta=meta)
+    if ptr.startswith("book:"):
+        return OutputItem(kind="book_card", pointer=ptr, title=title, body=body, meta=meta)
+    if ptr.startswith("event:"):
+        if temporal:
+            meta["start_at"] = temporal
+        return OutputItem(kind="event_card", pointer=ptr, title=title, body=body, meta=meta)
+    if ptr.startswith("todo:"):
+        if temporal:
+            meta["due_at"] = temporal
+        return OutputItem(kind="todo_card", pointer=ptr, title=title, body=body, meta=meta)
+    if ptr.startswith("rem:"):
+        if temporal:
+            meta["trigger_at"] = temporal
+        return OutputItem(
+            kind="reminder_card",
+            pointer=ptr,
+            title=title,
+            body=str(temporal or body),
+            meta=meta,
+        )
+    return OutputItem(kind="entity_list", pointer=ptr, title=title, body=body, meta=meta)
+
+
 def _entity_dict_to_card(
     data: dict[str, Any], *, already_existed: bool = False
 ) -> OutputItem | None:
@@ -399,6 +684,14 @@ def _entity_dict_to_card(
     if not isinstance(ptr, str):
         return None
     meta: dict[str, Any] = {"already_existed": True} if already_existed else {}
+    if ptr.startswith("shelf:"):
+        return OutputItem(
+            kind="entity_list",
+            pointer=ptr,
+            title=str(data.get("name", ptr)),
+            body=str(data.get("description", "")),
+            meta=meta,
+        )
     if ptr.startswith("page:"):
         return OutputItem(
             kind="page_card",

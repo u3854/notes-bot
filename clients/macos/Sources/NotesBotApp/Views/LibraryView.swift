@@ -7,8 +7,14 @@ struct LibraryView: View {
     @State private var selectedBookId: String?
 
     @State private var showNewShelfSheet = false
+    @State private var editingShelf: ShelfRecord?
     @State private var showNewPageSheet = false
     @State private var showNewBookSheet = false
+
+    private var selectedShelf: ShelfRecord? {
+        guard let slug = selectedShelfSlug else { return nil }
+        return appState.shelves.first(where: { $0.slug == slug })
+    }
 
     private var filteredPages: [PageRecord] {
         guard let slug = selectedShelfSlug else { return appState.pages }
@@ -28,6 +34,13 @@ struct LibraryView: View {
                     Text("Shelves")
                         .font(.headline)
                     Spacer()
+                    if let shelf = selectedShelf {
+                        Button { editingShelf = shelf } label: {
+                            Image(systemName: "pencil")
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Edit selected shelf")
+                    }
                     Button { showNewShelfSheet = true } label: {
                         Image(systemName: "plus")
                     }
@@ -52,6 +65,10 @@ struct LibraryView: View {
                         }
                         .tag(Optional(shelf.slug))
                         .contextMenu {
+                            Button("Edit Shelf…") {
+                                editingShelf = shelf
+                            }
+                            Divider()
                             Button("Delete Shelf", role: .destructive) {
                                 Task { await deleteShelf(shelf) }
                             }
@@ -163,6 +180,9 @@ struct LibraryView: View {
         }
         .sheet(isPresented: $showNewShelfSheet) {
             NewShelfSheet()
+        }
+        .sheet(item: $editingShelf) { shelf in
+            EditShelfSheet(shelf: shelf)
         }
         .sheet(isPresented: $showNewPageSheet) {
             NewPageSheet(defaultShelf: selectedShelfSlug ?? appState.shelves.first?.slug ?? "")
@@ -411,6 +431,52 @@ private struct NewShelfSheet: View {
         }
         .padding(20)
         .frame(width: 360)
+    }
+}
+
+private struct EditShelfSheet: View {
+    @Environment(AppState.self) private var appState
+    @Environment(\.dismiss) private var dismiss
+    let shelf: ShelfRecord
+    @State private var name = ""
+    @State private var description = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Edit Shelf").font(.headline)
+            Text(shelf.pointer)
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+            TextField("Name", text: $name)
+            TextField("Description (optional)", text: $description)
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Save") {
+                    Task {
+                        do {
+                            _ = try await appState.client.updateShelf(
+                                pointer: shelf.pointer,
+                                name: name,
+                                description: description
+                            )
+                            await appState.refreshDataOnly()
+                            dismiss()
+                        } catch {
+                            appState.errorMessage = error.localizedDescription
+                        }
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 360)
+        .onAppear {
+            name = shelf.name
+            description = shelf.description
+        }
     }
 }
 

@@ -8,6 +8,7 @@ struct CommandView: View {
 
     private let exampleCommands = [
         "Remember in work: ffmpeg command to embed cover art",
+        "Remind me in 10 minutes: stand up and stretch",
         "Search my ffmpeg note",
         "6 * 7"
     ]
@@ -19,7 +20,7 @@ struct CommandView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Command")
                         .font(.title2.bold())
-                    Text("Short structured turns — results render as pointer cards below.")
+                    Text("Short structured turns — results render as clean cards below.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -112,7 +113,9 @@ struct CommandView: View {
                 .overlay(
                     RoundedRectangle(cornerRadius: 12)
                         .stroke(
-                            isComposerFocused ? Color.accentColor.opacity(0.8) : Color.secondary.opacity(0.28),
+                            isComposerFocused
+                                ? Color.accentColor.opacity(0.8)
+                                : Color.secondary.opacity(0.28),
                             lineWidth: isComposerFocused ? 1.5 : 1
                         )
                 )
@@ -159,6 +162,16 @@ struct CommandView: View {
 private struct TurnResultCard: View {
     @Environment(AppState.self) private var appState
     let entry: TurnHistoryEntry
+    @State private var showTrace = false
+
+    private var cleanStatusText: String {
+        let raw = entry.response.response.trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.isEmpty { return "" }
+        if raw.hasPrefix("{") || raw.contains("\"prompt\"") || raw.contains("\"output\"") {
+            return entry.response.output.isEmpty ? "Done." : ""
+        }
+        return raw
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -171,14 +184,89 @@ private struct TurnResultCard: View {
                     .foregroundStyle(.secondary)
             }
 
-            if !entry.response.response.isEmpty {
-                Text(entry.response.response)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Color.secondary.opacity(0.12))
-                    .clipShape(Capsule())
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                if !cleanStatusText.isEmpty {
+                    Text(cleanStatusText)
+                        .font(.body)
+                        .foregroundStyle(.primary.opacity(0.92))
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 8)
+
+                if !entry.response.trace.isEmpty {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.15)) { showTrace.toggle() }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: showTrace ? "chevron.down" : "chevron.right")
+                                .font(.caption2)
+                            Text("Trace · \(entry.response.trace.count) step\(entry.response.trace.count == 1 ? "" : "s")")
+                                .font(.caption2.weight(.medium))
+                        }
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.secondary.opacity(0.08))
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if showTrace && !entry.response.trace.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(entry.response.trace) { step in
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Image(systemName: step.ok ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                                    .foregroundStyle(step.ok ? .green : .orange)
+                                    .font(.caption)
+                                Text(step.agentId)
+                                    .font(.caption2.monospaced().weight(.semibold))
+                                    .foregroundStyle(agentColor(step.agentId))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1)
+                                    .background(agentColor(step.agentId).opacity(0.14))
+                                    .clipShape(Capsule())
+                                Text(step.tool)
+                                    .font(.caption.monospaced().bold())
+                                if let action = step.action {
+                                    Text(action)
+                                        .font(.caption2)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Color.secondary.opacity(0.15))
+                                        .clipShape(Capsule())
+                                }
+                                Spacer()
+                                Text("\(step.durationMs) ms")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            if !step.summary.isEmpty {
+                                Text(step.summary)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            if !step.arguments.isEmpty {
+                                Text(formatArgs(step.arguments))
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                                    .lineLimit(3)
+                            }
+                        }
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(.background)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
+                }
+                .padding(8)
+                .background(Color.secondary.opacity(0.07))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
             }
 
             if let prompt = entry.response.prompt {
@@ -195,6 +283,22 @@ private struct TurnResultCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.secondary.opacity(0.05))
         .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func agentColor(_ agentId: String) -> Color {
+        switch agentId {
+        case "main": return .blue
+        case "upsert": return .purple
+        default: return .secondary
+        }
+    }
+
+    private func formatArgs(_ args: [String: JSONValue]) -> String {
+        guard let data = try? JSONEncoder().encode(args),
+              let str = String(data: data, encoding: .utf8) else {
+            return ""
+        }
+        return str
     }
 }
 
@@ -227,8 +331,11 @@ private struct InlineAgentPromptView: View {
                             }
                         }
                         .buttonStyle(.borderedProminent)
-                        .tint(opt.id == "confirm_delete" ? .red : (opt.id == "cancel" ? .gray : .accentColor))
-                        .controlSize(.small)
+                        .tint(
+                            opt.id == "confirm_delete"
+                                ? .red
+                                : (opt.id == "cancel" ? .gray : .accentColor)
+                        )
                     }
                 }
             } else {
@@ -261,6 +368,24 @@ private struct OutputItemCard: View {
         }
     }
 
+    private var isCodeLike: Bool {
+        item.kind == "page_card" || item.kind == "command_snippet"
+    }
+
+    private var humanSubtitle: String? {
+        if item.kind == "reminder_card" {
+            let raw = item.meta["trigger_at"]?.stringValue ?? item.body
+            return DateFormatters.formatDisplayWithRelative(raw)
+        }
+        if item.kind == "event_card", let start = item.meta["start_at"]?.stringValue {
+            return DateFormatters.formatDisplayWithRelative(start)
+        }
+        if item.kind == "todo_card", let due = item.meta["due_at"]?.stringValue {
+            return "Due \(DateFormatters.formatDisplayWithRelative(due))"
+        }
+        return nil
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
@@ -277,7 +402,7 @@ private struct OutputItemCard: View {
                         .background(Color.secondary.opacity(0.15))
                         .clipShape(Capsule())
                 }
-                if !item.body.isEmpty {
+                if isCodeLike && !item.body.isEmpty {
                     Button {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(item.body, forType: .string)
@@ -290,25 +415,40 @@ private struct OutputItemCard: View {
                 }
             }
 
+            if let subtitle = humanSubtitle {
+                Label(subtitle, systemImage: "clock")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+
             if let ptr = item.pointer {
                 Button {
                     appState.jump(toPointer: ptr)
                 } label: {
                     Text(ptr)
                         .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.secondary.opacity(0.8))
                 }
                 .buttonStyle(.plain)
             }
 
-            if !item.body.isEmpty {
+            if item.kind == "calculation_result" && !item.body.isEmpty {
                 Text(item.body)
-                    .font(item.kind == "calculation_result" ? .title3.monospaced() : .body.monospaced())
+                    .font(.title3.weight(.semibold))
                     .textSelection(.enabled)
-                    .padding(8)
+            } else if isCodeLike && !item.body.isEmpty {
+                Text(item.body)
+                    .font(.body.monospaced())
+                    .textSelection(.enabled)
+                    .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(.background)
                     .clipShape(RoundedRectangle(cornerRadius: 6))
+            } else if item.kind != "reminder_card" && !item.body.isEmpty {
+                Text(item.body)
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
             }
         }
         .padding(12)

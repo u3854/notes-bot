@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from collections.abc import Callable
 from typing import Any, Literal
 
@@ -91,7 +92,30 @@ class UpsertAgent:
         tags: list[str] | None = None,
         target_pointer: str | None = None,
         allow_duplicate: bool = False,
+        trace_entries: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        def _trace(
+            tool: str,
+            arguments: dict[str, Any],
+            *,
+            ok: bool = True,
+            action: str | None = None,
+            summary: str = "",
+            duration_ms: int = 0,
+        ) -> None:
+            if trace_entries is not None:
+                trace_entries.append(
+                    {
+                        "agent_id": "upsert",
+                        "tool": tool,
+                        "arguments": arguments,
+                        "ok": ok,
+                        "action": action,
+                        "summary": summary,
+                        "duration_ms": duration_ms,
+                    }
+                )
+
         # 1. Explicit target pointer update bypasses ambiguity search
         if target_pointer:
             page = self.service.update_page(
@@ -123,6 +147,13 @@ class UpsertAgent:
         # 4. Fast path: exact normalized body match under a different title (0 LLM tokens)
         body_match = self.service.library.find_duplicate_page_by_body(shelf, body)
         if body_match is not None:
+            _trace(
+                "hard_block",
+                {"shelf": shelf, "title": title},
+                ok=False,
+                action="exact_body",
+                summary=f"conflict: {body_match.pointer}",
+            )
             return {
                 "ok": False,
                 "action": "ask_user",
@@ -142,12 +173,14 @@ class UpsertAgent:
 
         # 5. Deterministic hybrid pre-search for closely related Pages on the same shelf
         candidate_text = f"{title} {body}".strip()
+        t_search = time.perf_counter()
         related_hits = self.service.search(
             candidate_text,
             entity_types=["page"],
             shelf=shelf,
             limit=related_limit,
         )
+        search_ms = int((time.perf_counter() - t_search) * 1000)
         related_map: dict[str, dict[str, Any]] = {}
         if existing is not None:
             kw_overlap = round(
@@ -182,17 +215,34 @@ class UpsertAgent:
                     "keyword_overlap": kw_overlap,
                 }
 
+        _trace(
+            "search_related",
+            {"entity_type": "page", "shelf": shelf, "limit": related_limit},
+            ok=True,
+            summary=f"{len(related_map)} related item(s)",
+            duration_ms=search_ms,
+        )
+
         # 6. Fast path: nothing closely related -> create immediately (0 LLM tokens)
         if not related_map:
             page = self.service.create_page(shelf=shelf, title=title, body=body, tags=tags)
             return {"ok": True, "action": "create_new", "result": page.model_dump()}
 
         # 7. Focused 1-shot LLM decision over {candidate, related_items}
+        t_decide = time.perf_counter()
         decision = await self._decide(
             entity_kind="page",
             candidate={"shelf": shelf, "title": title, "body": body, "tags": tags or []},
             related_items=list(related_map.values()),
             auto_update=auto_update,
+        )
+        _trace(
+            "decide",
+            {"entity_kind": "page", "related_count": len(related_map)},
+            ok=True,
+            action=decision.action,
+            summary=decision.target_pointer or decision.reason,
+            duration_ms=int((time.perf_counter() - t_decide) * 1000),
         )
         logger.info("UpsertAgent(page) decision: %s", decision.model_dump())
 
@@ -225,6 +275,13 @@ class UpsertAgent:
                 action = "ask_user"
                 blocked_by = blocker_reason_code
                 block_reason = blocker_msg
+                _trace(
+                    "hard_block",
+                    {"entity_kind": "page", "target": blocker_ptr},
+                    ok=False,
+                    action=blocker_reason_code,
+                    summary=f"conflict: {blocker_ptr}",
+                )
                 logger.info(
                     "UpsertAgent(page) hard-blocked create_new (%s): %s",
                     blocker_reason_code,
@@ -293,7 +350,30 @@ class UpsertAgent:
         initial_pages: list[str] | None = None,
         allow_cross_shelf: bool = False,
         allow_duplicate: bool = False,
+        trace_entries: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        def _trace(
+            tool: str,
+            arguments: dict[str, Any],
+            *,
+            ok: bool = True,
+            action: str | None = None,
+            summary: str = "",
+            duration_ms: int = 0,
+        ) -> None:
+            if trace_entries is not None:
+                trace_entries.append(
+                    {
+                        "agent_id": "upsert",
+                        "tool": tool,
+                        "arguments": arguments,
+                        "ok": ok,
+                        "action": action,
+                        "summary": summary,
+                        "duration_ms": duration_ms,
+                    }
+                )
+
         settings = self.service.get_settings()
         auto_update = settings.upsert.auto_update_existing
         related_limit = settings.upsert.related_limit
@@ -355,12 +435,14 @@ class UpsertAgent:
 
         # Pre-search related books on the same shelf
         candidate_text = f"{title} {description}".strip()
+        t_search = time.perf_counter()
         related_hits = self.service.search(
             candidate_text,
             entity_types=["book"],
             shelf=shelf,
             limit=related_limit,
         )
+        search_ms = int((time.perf_counter() - t_search) * 1000)
         related_map: dict[str, dict[str, Any]] = {}
         for hit in related_hits:
             full_book = self.service.library.get_book(hit.pointer)
@@ -379,6 +461,14 @@ class UpsertAgent:
                 "keyword_overlap": kw_overlap,
             }
 
+        _trace(
+            "search_related",
+            {"entity_type": "book", "shelf": shelf, "limit": related_limit},
+            ok=True,
+            summary=f"{len(related_map)} related item(s)",
+            duration_ms=search_ms,
+        )
+
         if not related_map:
             book = self.service.create_book(
                 shelf=shelf,
@@ -390,6 +480,7 @@ class UpsertAgent:
             )
             return {"ok": True, "action": "create_new", "result": book.model_dump()}
 
+        t_decide = time.perf_counter()
         decision = await self._decide(
             entity_kind="book",
             candidate={
@@ -400,6 +491,14 @@ class UpsertAgent:
             },
             related_items=list(related_map.values()),
             auto_update=auto_update,
+        )
+        _trace(
+            "decide",
+            {"entity_kind": "book", "related_count": len(related_map)},
+            ok=True,
+            action=decision.action,
+            summary=decision.target_pointer or decision.reason,
+            duration_ms=int((time.perf_counter() - t_decide) * 1000),
         )
         logger.info("UpsertAgent(book) decision: %s", decision.model_dump())
 
@@ -427,6 +526,13 @@ class UpsertAgent:
                 action = "ask_user"
                 blocked_by = blocker_reason_code
                 block_reason = blocker_msg
+                _trace(
+                    "hard_block",
+                    {"entity_kind": "book", "target": blocker_ptr},
+                    ok=False,
+                    action=blocker_reason_code,
+                    summary=f"conflict: {blocker_ptr}",
+                )
                 logger.info(
                     "UpsertAgent(book) hard-blocked create_new (%s): %s",
                     blocker_reason_code,

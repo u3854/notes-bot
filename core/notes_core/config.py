@@ -34,14 +34,14 @@ class SuggestionToggles(BaseModel):
 class LLMConfig(BaseModel):
     """Configuration for the pluggable LLM provider."""
 
-    provider: Literal["openai_compatible", "mock"] = "openai_compatible"
+    provider: Literal["openai_compatible", "sarvam", "mock"] = "openai_compatible"
     base_url: str = Field(
         default="http://127.0.0.1:9931/v1",
-        description="Base URL for llama-server or any OpenAI-compatible API.",
+        description="Base URL for llama-server, Sarvam (/v2), or any OpenAI-compatible API.",
     )
     api_key: str = Field(
         default="local-no-key",
-        description="API key (unused by default llama-server; required for cloud APIs).",
+        description="API key (unused by llama-server; Sarvam falls back to SARVAM_API_KEY env).",
     )
     model: str = Field(default="local-model", description="Model identifier sent to the API.")
     timeout_seconds: float = 180.0

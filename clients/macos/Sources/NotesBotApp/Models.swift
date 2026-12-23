@@ -103,10 +103,78 @@ struct OutputItem: Codable, Sendable, Identifiable, Hashable {
     }
 }
 
+struct ToolTraceEntry: Codable, Sendable, Identifiable, Hashable {
+    let agentId: String
+    let tool: String
+    let arguments: [String: JSONValue]
+    let ok: Bool
+    let action: String?
+    let summary: String
+    let durationMs: Int
+
+    var id: String { "\(agentId)|\(tool)|\(summary)|\(durationMs)|\(arguments.count)" }
+
+    enum CodingKeys: String, CodingKey {
+        case tool, arguments, ok, action, summary
+        case agentId = "agent_id"
+        case durationMs = "duration_ms"
+    }
+
+    init(
+        agentId: String = "main",
+        tool: String,
+        arguments: [String: JSONValue],
+        ok: Bool,
+        action: String?,
+        summary: String,
+        durationMs: Int
+    ) {
+        self.agentId = agentId
+        self.tool = tool
+        self.arguments = arguments
+        self.ok = ok
+        self.action = action
+        self.summary = summary
+        self.durationMs = durationMs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.agentId = try c.decodeIfPresent(String.self, forKey: .agentId) ?? "main"
+        self.tool = try c.decode(String.self, forKey: .tool)
+        self.arguments = try c.decodeIfPresent([String: JSONValue].self, forKey: .arguments) ?? [:]
+        self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        self.action = try c.decodeIfPresent(String.self, forKey: .action)
+        self.summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? ""
+        self.durationMs = try c.decodeIfPresent(Int.self, forKey: .durationMs) ?? 0
+    }
+}
+
 struct AgentResponse: Codable, Sendable, Hashable {
     let response: String
     let prompt: AgentPrompt?
     let output: [OutputItem]
+    let trace: [ToolTraceEntry]
+
+    init(
+        response: String,
+        prompt: AgentPrompt?,
+        output: [OutputItem],
+        trace: [ToolTraceEntry] = []
+    ) {
+        self.response = response
+        self.prompt = prompt
+        self.output = output
+        self.trace = trace
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.response = try c.decodeIfPresent(String.self, forKey: .response) ?? ""
+        self.prompt = try c.decodeIfPresent(AgentPrompt.self, forKey: .prompt)
+        self.output = try c.decodeIfPresent([OutputItem].self, forKey: .output) ?? []
+        self.trace = try c.decodeIfPresent([ToolTraceEntry].self, forKey: .trace) ?? []
+    }
 }
 
 // MARK: - Core Entities
@@ -554,6 +622,15 @@ enum DateFormatters {
     static func formatDisplay(_ raw: String?) -> String {
         guard let date = parse(raw) else { return raw ?? "—" }
         return date.formatted(date: .abbreviated, time: .shortened)
+    }
+
+    static func formatDisplayWithRelative(_ raw: String?) -> String {
+        guard let date = parse(raw) else { return raw ?? "—" }
+        let formatted = date.formatted(date: .abbreviated, time: .shortened)
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .short
+        let rel = formatter.localizedString(for: date, relativeTo: Date())
+        return "\(formatted) (\(rel))"
     }
 
     static func formatISO(_ date: Date) -> String {
