@@ -111,13 +111,19 @@ struct ToolTraceEntry: Codable, Sendable, Identifiable, Hashable {
     let action: String?
     let summary: String
     let durationMs: Int
+    let inputTokens: Int?
+    let outputTokens: Int?
 
-    var id: String { "\(agentId)|\(tool)|\(summary)|\(durationMs)|\(arguments.count)" }
+    var id: String {
+        "\(agentId)|\(tool)|\(summary)|\(durationMs)|\(inputTokens ?? -1)|\(outputTokens ?? -1)|\(arguments.count)"
+    }
 
     enum CodingKeys: String, CodingKey {
         case tool, arguments, ok, action, summary
         case agentId = "agent_id"
         case durationMs = "duration_ms"
+        case inputTokens = "input_tokens"
+        case outputTokens = "output_tokens"
     }
 
     init(
@@ -127,7 +133,9 @@ struct ToolTraceEntry: Codable, Sendable, Identifiable, Hashable {
         ok: Bool,
         action: String?,
         summary: String,
-        durationMs: Int
+        durationMs: Int,
+        inputTokens: Int? = nil,
+        outputTokens: Int? = nil
     ) {
         self.agentId = agentId
         self.tool = tool
@@ -136,6 +144,8 @@ struct ToolTraceEntry: Codable, Sendable, Identifiable, Hashable {
         self.action = action
         self.summary = summary
         self.durationMs = durationMs
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
     }
 
     init(from decoder: Decoder) throws {
@@ -147,6 +157,8 @@ struct ToolTraceEntry: Codable, Sendable, Identifiable, Hashable {
         self.action = try c.decodeIfPresent(String.self, forKey: .action)
         self.summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? ""
         self.durationMs = try c.decodeIfPresent(Int.self, forKey: .durationMs) ?? 0
+        self.inputTokens = try c.decodeIfPresent(Int.self, forKey: .inputTokens)
+        self.outputTokens = try c.decodeIfPresent(Int.self, forKey: .outputTokens)
     }
 }
 
@@ -631,6 +643,20 @@ enum DateFormatters {
         formatter.unitsStyle = .short
         let rel = formatter.localizedString(for: date, relativeTo: Date())
         return "\(formatted) (\(rel))"
+    }
+
+    static func formatEventRange(startRaw: String?, endRaw: String?) -> String {
+        guard let start = parse(startRaw) else { return startRaw ?? "—" }
+        guard let end = parse(endRaw) else { return formatDisplayWithRelative(startRaw) }
+        let cal = Calendar.current
+        let startStr = start.formatted(date: .abbreviated, time: .shortened)
+        let endStr = cal.isDate(start, inSameDayAs: end)
+            ? end.formatted(date: .omitted, time: .shortened)
+            : end.formatted(date: .abbreviated, time: .shortened)
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .short
+        let rel = formatter.localizedString(for: start, relativeTo: Date())
+        return "\(startStr) – \(endStr) (\(rel))"
     }
 
     static func formatISO(_ date: Date) -> String {

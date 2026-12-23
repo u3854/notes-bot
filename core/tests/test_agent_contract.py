@@ -36,8 +36,8 @@ def test_system_prompt_includes_local_weekday_offset_and_utc():
     )
     assert "Wednesday, 2026-12-23 19:15:00 +05:30 (Asia/Kolkata)" in prompt
     assert "UTC: 2026-12-23T13:45:00Z" in prompt
-    assert "delay_minutes" in prompt
-    assert "NEVER search, list books/shelves, or link pages" in prompt
+    assert "planner" in prompt.lower()
+    assert "ONLY use when the category of info requested is NOT clear" in prompt
 
 
 def test_reminder_delay_minutes_and_naive_local_timestamp_conversion(tmp_path):
@@ -58,9 +58,20 @@ def test_reminder_delay_minutes_and_naive_local_timestamp_conversion(tmp_path):
     res = disp.dispatch("create_reminder", {"message": "Math class", "delay_minutes": 10})
     after = datetime.now(UTC)
     assert res["ok"] is True
-    compact = _compact_tool_result_for_llm(res)
+    compact = _compact_tool_result_for_llm(res, timezone_name="Asia/Kolkata")
     assert "targets" not in compact["result"]
     assert "recurrence" not in compact["result"]
+    assert "(Asia/Kolkata)" in compact["result"]["trigger_at"]
+    compact_list = _compact_tool_result_for_llm(
+        {
+            "ok": True,
+            "result": [
+                {"pointer": "event:2026-12-24/mlp", "start_at": "2026-12-24T14:15:00Z"}
+            ],
+        },
+        timezone_name="Asia/Kolkata",
+    )
+    assert compact_list["result"][0]["start_at"] == "2026-12-24 19:45 (Asia/Kolkata)"
     trig = datetime.fromisoformat(res["result"]["trigger_at"].replace("Z", "+00:00"))
     assert (
         before + timedelta(minutes=9, seconds=50)
@@ -73,6 +84,33 @@ def test_reminder_delay_minutes_and_naive_local_timestamp_conversion(tmp_path):
     parsed = _parse_agent_response(malformed, [{"tool": "create_reminder", "output": res}])
     assert parsed.response == "Reminder set."
     assert "prompt" not in parsed.response.lower()
+
+    # Typed list_events exact date filtering (pure SQL in IST) + scoped fuzzy query
+    svc.create_event("MLP class", start_at="2026-12-24T14:15:00Z", timezone="Asia/Kolkata")
+    svc.create_shelf("Knowledge", description="Coding, AI, Math")
+
+    today_evs = disp.dispatch(
+        "list_events", {"start_date": "2026-12-23", "end_date": "2026-12-23"}
+    )
+    assert today_evs["ok"] is True
+    assert today_evs["result"] == []
+
+    tmrw_evs = disp.dispatch(
+        "list_events", {"start_date": "2026-12-24", "end_date": "2026-12-24"}
+    )
+    assert tmrw_evs["ok"] is True
+    assert [e["pointer"] for e in tmrw_evs["result"]] == ["event:2026-12-24/mlp-class"]
+
+    # Fuzzy query scoped to events finds exact keyword match and returns [] for unrelated text
+    assert [
+        e["pointer"] for e in disp.dispatch("list_events", {"query": "MLP"})["result"]
+    ] == ["event:2026-12-24/mlp-class"]
+    assert disp.dispatch("list_events", {"query": "birthday"})["result"] == []
+
+    # search_all excludes shelves even when shelf description matches the keyword
+    all_math = disp.dispatch("search_all", {"query": "math"})
+    assert all_math["ok"] is True
+    assert all(not item["pointer"].startswith("shelf:") for item in all_math["result"])
     db.close()
 
 
@@ -130,8 +168,6 @@ async def test_orchestrator_runs_tool_and_strips_disabled_suggestion(tmp_path):
     svc.create_shelf("Work")
     page = svc.create_page("work", "FFmpeg Embed", "ffmpeg -i in.mp3 -i cover.jpg out.mp3")
 
-    # 1. With all suggestion toggles OFF, Phase B schema round-trip is skipped and cards are
-    # backfilled deterministically (no extra tokens, no hallucinated command_snippet cards).
     svc.patch_settings(
         {
             "suggestions": {
@@ -141,94 +177,37 @@ async def test_orchestrator_runs_tool_and_strips_disabled_suggestion(tmp_path):
             }
         }
     )
-    mock_fast = MockLLMProvider(
-        responses=[
-            LLMCompletion(
-                tool_calls=[
-                    ToolCall(id="c0", name="search_items", arguments={"query": "ffmpeg"})
-                ]
-            ),
-            LLMCompletion(content="Here is your ffmpeg note."),
-        ]
-    )
-    resp_fast = await AgentOrchestrator(svc, provider=mock_fast).run_turn(
-        "what is my ffmpeg command?"
-    )
-    assert resp_fast.response == "Here is your ffmpeg note."
-    assert len(resp_fast.output) == 1
-    assert resp_fast.output[0].pointer == page.pointer
-    assert resp_fast.prompt is None
-    assert len(mock_fast.recorded_calls) == 2
-    assert all(c["json_schema"] is None for c in mock_fast.recorded_calls)
-
-    # 2. With one suggestion toggle ON, Phase B runs with dynamic json_schema excluding
-    # disabled kinds AND server-side enforcement strips any disallowed prompt kind + fake
-    # tool-name command_snippet cards.
-    svc.patch_settings(
-        {
-            "suggestions": {
-                "suggest_save_note": True,
-                "suggest_new_book": False,
-                "suggest_new_shelf": False,
-            }
-        }
-    )
     mock = MockLLMProvider(
         responses=[
             LLMCompletion(
-                tool_calls=[
-                    ToolCall(id="c1", name="search_items", arguments={"query": "ffmpeg"})
-                ]
-            ),
-            LLMCompletion(content="Here is your ffmpeg note."),
-            LLMCompletion(
                 content=json.dumps(
                     {
-                        "response": "Here is your ffmpeg note.",
-                        "prompt": {
-                            "kind": "suggest_new_book",
-                            "message": "Should I create a book?",
-                            "options": [{"id": "approve", "label": "Yes"}],
-                        },
-                        "output": [
-                            {
-                                "kind": "command_snippet",
-                                "pointer": None,
-                                "title": "search_items",
-                                "body": "search_items",
-                            },
-                            {
-                                "kind": "page_card",
-                                "pointer": page.pointer,
-                                "title": page.title,
-                                "body": page.body,
-                            },
+                        "mode": "delegate",
+                        "tasks": [
+                            {"domain": "library", "instruction": "Find my ffmpeg command note."}
                         ],
+                        "reply": None,
                     }
                 )
             ),
+            LLMCompletion(
+                tool_calls=[
+                    ToolCall(id="c0", name="search_library", arguments={"query": "ffmpeg"})
+                ]
+            ),
+            LLMCompletion(content="Here is your ffmpeg note."),
         ]
     )
-    orch = AgentOrchestrator(svc, provider=mock)
-    resp = await orch.run_turn("what is my ffmpeg command?")
-
+    resp = await AgentOrchestrator(svc, provider=mock).run_turn("what is my ffmpeg command?")
     assert resp.response == "Here is your ffmpeg note."
     assert len(resp.output) == 1
     assert resp.output[0].pointer == page.pointer
     assert resp.prompt is None
-
-    for call in mock.recorded_calls:
-        assert not (call["tools"] and call["json_schema"] is not None)
-
-    assert mock.recorded_calls[0]["tools"] is not None
-    assert mock.recorded_calls[0]["json_schema"] is None
-    final_call = mock.recorded_calls[-1]
-    assert final_call["tools"] is None
-    sent_enum = final_call["json_schema"]["$defs"]["AgentPrompt"]["properties"]["kind"]["enum"]
-    assert "suggest_save_note" in sent_enum
-    assert "suggest_new_book" not in sent_enum
-    assert "suggest_new_shelf" not in sent_enum
-
+    # Planner uses json_schema with no tools; library sub-agent uses tools with no json_schema
+    assert mock.recorded_calls[0]["tools"] is None
+    assert mock.recorded_calls[0]["json_schema"] is not None
+    assert mock.recorded_calls[1]["tools"] is not None
+    assert mock.recorded_calls[1]["json_schema"] is None
     assert len(svc.library.list_pages()) == 1
     db.close()
 
@@ -315,6 +294,7 @@ def test_sarvam_provider_headers_defaults_and_payload(monkeypatch):
     )
     assert payload["model"] == "sarvam-105b"
     assert payload["reasoning_effort"] == "low"
+    assert "top_p" not in payload
     assert "top_k" not in payload
     assert "chat_template_kwargs" not in payload
     assert "reasoning_budget" not in payload
@@ -333,9 +313,20 @@ async def test_duplicate_guards_and_deterministic_output_backfill(tmp_path):
     svc = NotesService(db, embedding_provider=NullEmbeddingProvider())
     svc.create_shelf("Work")
 
-    # 1. First save creates page and backfills page_card even when LLM returns output: []
+    # 1. First save creates page and backfills page_card deterministically
     mock = MockLLMProvider(
         responses=[
+            LLMCompletion(
+                content=json.dumps(
+                    {
+                        "mode": "delegate",
+                        "tasks": [
+                            {"domain": "library", "instruction": "Save FFmpeg Cover in work."}
+                        ],
+                        "reply": None,
+                    }
+                )
+            ),
             LLMCompletion(
                 tool_calls=[
                     ToolCall(
@@ -349,9 +340,7 @@ async def test_duplicate_guards_and_deterministic_output_backfill(tmp_path):
                     )
                 ]
             ),
-            LLMCompletion(
-                content=json.dumps({"response": "Saved.", "prompt": None, "output": []})
-            ),
+            LLMCompletion(content="Saved."),
         ]
     )
     orch = AgentOrchestrator(svc, provider=mock)
@@ -379,6 +368,17 @@ async def test_duplicate_guards_and_deterministic_output_backfill(tmp_path):
     mock_conflict = MockLLMProvider(
         responses=[
             LLMCompletion(
+                content=json.dumps(
+                    {
+                        "mode": "delegate",
+                        "tasks": [
+                            {"domain": "library", "instruction": "Save updated FFmpeg Cover."}
+                        ],
+                        "reply": None,
+                    }
+                )
+            ),
+            LLMCompletion(
                 tool_calls=[
                     ToolCall(
                         id="s2",
@@ -391,9 +391,7 @@ async def test_duplicate_guards_and_deterministic_output_backfill(tmp_path):
                     )
                 ]
             ),
-            LLMCompletion(
-                content=json.dumps({"response": "Already exists.", "prompt": None, "output": []})
-            ),
+            LLMCompletion(content="Already exists."),
         ]
     )
     r_conflict = await AgentOrchestrator(svc, provider=mock_conflict).run_turn("save updated")
@@ -423,15 +421,23 @@ async def test_duplicate_guards_and_deterministic_output_backfill(tmp_path):
     )
     assert m2["already_existed"] is True and m1["result"]["id"] == m2["result"]["id"]
 
-    # 5. Calculator output backfill works even when LLM leaves output empty
+    # 5. Calculator output backfill works cleanly via math sub-agent
     mock_calc = MockLLMProvider(
         responses=[
+            LLMCompletion(
+                content=json.dumps(
+                    {
+                        "mode": "delegate",
+                        "tasks": [{"domain": "math", "instruction": "Compute 6 * 7."}],
+                        "reply": None,
+                    }
+                )
+            ),
             LLMCompletion(
                 tool_calls=[
                     ToolCall(id="calc1", name="calculate", arguments={"expression": "6 * 7"})
                 ]
             ),
-            LLMCompletion(content=json.dumps({"response": "42", "prompt": None, "output": []})),
         ]
     )
     r_calc = await AgentOrchestrator(svc, provider=mock_calc).run_turn("6 * 7")
@@ -446,9 +452,23 @@ async def test_orchestrator_stops_after_terminal_tool_and_caps_iterations(tmp_pa
     svc = NotesService(db, embedding_provider=NullEmbeddingProvider())
     rem = svc.create_reminder("Math class", trigger_at="2026-12-23T15:07:30Z")
 
-    # 1. Terminal tool (create_reminder) stops after 1 tool iteration even if model wants more
+    # 1. Terminal tool (create_reminder) stops after 1 tool iteration (planner + 1 tool call)
     mock_term = MockLLMProvider(
         responses=[
+            LLMCompletion(
+                content=json.dumps(
+                    {
+                        "mode": "delegate",
+                        "tasks": [
+                            {
+                                "domain": "reminder",
+                                "instruction": "Create reminder in 10 minutes: Stretch.",
+                            }
+                        ],
+                        "reply": None,
+                    }
+                )
+            ),
             LLMCompletion(
                 tool_calls=[
                     ToolCall(
@@ -458,55 +478,52 @@ async def test_orchestrator_stops_after_terminal_tool_and_caps_iterations(tmp_pa
                     )
                 ]
             ),
-            # Phase B formatting call (must NOT be another tool-calling iteration!)
-            LLMCompletion(
-                content=json.dumps({"response": "Reminder set.", "prompt": None, "output": []})
-            ),
         ]
     )
     resp = await AgentOrchestrator(svc, provider=mock_term).run_turn("remind me in 10 min")
-    assert len(resp.trace) == 1
-    assert resp.trace[0].tool == "create_reminder"
-    assert resp.trace[0].agent_id == "main"
-    # Exactly 2 provider calls: Phase A (tools) + Phase B (json_schema)
+    assert [t.agent_id for t in resp.trace] == ["main", "reminder"]
+    assert resp.trace[1].tool == "create_reminder"
     assert len(mock_term.recorded_calls) == 2
-    assert mock_term.recorded_calls[0]["tools"] is not None
-    assert mock_term.recorded_calls[1]["json_schema"] is not None
 
-    # 2. Read-only lookup caps at 2 iterations (prevents step-3 hallucinated dismiss_reminder)
+    # 2. Read-only lookup caps at 2 sub-agent iterations (prevents step-3 dismiss_reminder)
     mock_loop = MockLLMProvider(
         responses=[
             LLMCompletion(
-                tool_calls=[
-                    ToolCall(
-                        id="s1",
-                        name="search_items",
-                        arguments={"query": "*", "entity_types": ["rem"]},
-                    )
-                ]
+                content=json.dumps(
+                    {
+                        "mode": "delegate",
+                        "tasks": [{"domain": "reminder", "instruction": "List active reminders."}],
+                        "reply": None,
+                    }
+                )
+            ),
+            LLMCompletion(
+                tool_calls=[ToolCall(id="s1", name="list_reminders", arguments={})]
             ),
             LLMCompletion(
                 tool_calls=[ToolCall(id="g1", name="get_item", arguments={"pointer": rem.pointer})]
-            ),
-            # Phase B formatting call — step 3 tool call is never requested
-            LLMCompletion(
-                content=json.dumps({"response": "1 reminder.", "prompt": None, "output": []})
             ),
         ]
     )
     resp_loop = await AgentOrchestrator(
         svc, provider=mock_loop, max_tool_iterations=2
     ).run_turn("do i have reminders?")
-    assert [t.tool for t in resp_loop.trace] == ["search_items", "get_item"]
+    assert [t.tool for t in resp_loop.trace] == ["plan", "list_reminders", "get_item"]
     assert len(mock_loop.recorded_calls) == 3
-    assert mock_loop.recorded_calls[-1]["json_schema"] is not None
-    # Reminder was NOT dismissed
     assert svc.reminders.get_reminder(rem.pointer).status == "active"
 
-    # 3. search_items list results are deterministically backfilled into full cards even when
-    # Phase B falls back to static summary with output: []
+    # 3. search_items list results are deterministically backfilled into full cards
     mock_search_only = MockLLMProvider(
         responses=[
+            LLMCompletion(
+                content=json.dumps(
+                    {
+                        "mode": "delegate",
+                        "tasks": [{"domain": "search", "instruction": "Search for math."}],
+                        "reply": None,
+                    }
+                )
+            ),
             LLMCompletion(
                 tool_calls=[
                     ToolCall(
@@ -516,28 +533,40 @@ async def test_orchestrator_stops_after_terminal_tool_and_caps_iterations(tmp_pa
                     )
                 ]
             ),
-            # Simulate malformed/empty Phase B output
-            LLMCompletion(content=""),
         ]
     )
     resp_search = await AgentOrchestrator(
         svc, provider=mock_search_only, max_tool_iterations=1
-    ).run_turn("do i have anything coming up?")
+    ).run_turn("anything about math?")
     assert resp_search.response == "Found 1 item(s)."
     assert len(resp_search.output) == 1
     assert resp_search.output[0].kind == "reminder_card"
     assert resp_search.output[0].pointer == rem.pointer
     assert resp_search.output[0].meta["trigger_at"] == "2026-12-23T15:07:30Z"
 
-    # 4. Intermediate search_items + dismiss_reminder returns ZERO redundant cards (message only)
+    # 4. Intermediate lookup + dismiss_reminder returns ZERO redundant cards (message only)
     mock_dismiss = MockLLMProvider(
         responses=[
+            LLMCompletion(
+                content=json.dumps(
+                    {
+                        "mode": "delegate",
+                        "tasks": [
+                            {
+                                "domain": "reminder",
+                                "instruction": "Dismiss the upcoming math reminder.",
+                            }
+                        ],
+                        "reply": None,
+                    }
+                )
+            ),
             LLMCompletion(
                 tool_calls=[
                     ToolCall(
                         id="s3",
-                        name="search_items",
-                        arguments={"query": "math", "entity_types": ["rem"]},
+                        name="list_reminders",
+                        arguments={"query": "math"},
                     )
                 ]
             ),
@@ -546,21 +575,44 @@ async def test_orchestrator_stops_after_terminal_tool_and_caps_iterations(tmp_pa
                     ToolCall(id="d1", name="dismiss_reminder", arguments={"pointer": rem.pointer})
                 ]
             ),
-            LLMCompletion(
-                content=json.dumps(
-                    {
-                        "response": "Removed math class reminder.",
-                        "prompt": None,
-                        "output": [{"kind": "reminder_card", "title": "Math class"}],
-                    }
-                )
-            ),
         ]
     )
     resp_dismiss = await AgentOrchestrator(
         svc, provider=mock_dismiss, max_tool_iterations=2
     ).run_turn("remove the upcoming reminder please")
-    assert resp_dismiss.response == "Removed math class reminder."
     assert resp_dismiss.output == []
     assert svc.reminders.get_reminder(rem.pointer).status == "dismissed"
+
+    # 5. Short follow-up question records [via list_events] in history without forcing tool_choice
+    mock_followup = MockLLMProvider(
+        responses=[
+            LLMCompletion(
+                content=json.dumps(
+                    {
+                        "mode": "delegate",
+                        "tasks": [
+                            {
+                                "domain": "calendar",
+                                "instruction": "List events on 2026-12-24.",
+                            }
+                        ],
+                        "reply": None,
+                    }
+                )
+            ),
+            LLMCompletion(
+                tool_calls=[
+                    ToolCall(
+                        id="f1",
+                        name="list_events",
+                        arguments={"start_date": "2026-12-24", "end_date": "2026-12-24"},
+                    )
+                ]
+            ),
+            LLMCompletion(content="Found 1 event tomorrow."),
+        ]
+    )
+    orch_fu = AgentOrchestrator(svc, provider=mock_followup, max_tool_iterations=2)
+    await orch_fu.run_turn("tomorrow?")
+    assert orch_fu._history[-1]["content"].startswith("[via list_events]")
     db.close()

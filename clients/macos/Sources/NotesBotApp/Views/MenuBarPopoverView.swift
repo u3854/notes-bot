@@ -184,6 +184,8 @@ private struct TrayReplySummary: View {
                 Text(cleanStatus)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
             }
             ForEach(reply.output.prefix(2)) { item in
                 HStack(spacing: 8) {
@@ -197,9 +199,15 @@ private struct TrayReplySummary: View {
                             .foregroundStyle(.orange)
                     } else if item.kind == "event_card",
                               let start = item.meta["start_at"]?.stringValue {
-                        Text(DateFormatters.formatDisplay(start))
+                        Text(
+                            DateFormatters.formatEventRange(
+                                startRaw: start,
+                                endRaw: item.meta["end_at"]?.stringValue
+                            )
+                        )
                             .font(.caption)
                             .foregroundStyle(.teal)
+                            .multilineTextAlignment(.trailing)
                     } else if item.kind == "calculation_result" {
                         Text(item.body)
                             .font(.callout.weight(.semibold))

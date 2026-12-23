@@ -25,6 +25,8 @@ class LLMCompletion:
     content: str | None = None
     tool_calls: list[ToolCall] = field(default_factory=list)
     raw: dict[str, Any] = field(default_factory=dict)
+    input_tokens: int | None = None
+    output_tokens: int | None = None
 
 
 class LLMProvider(ABC):
@@ -147,10 +149,15 @@ class OpenAICompatibleProvider(LLMProvider):
                     arguments=args,
                 )
             )
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        in_tok = usage.get("prompt_tokens")
+        out_tok = usage.get("completion_tokens")
         return LLMCompletion(
             content=choice.get("content"),
             tool_calls=parsed_calls,
             raw=data,
+            input_tokens=int(in_tok) if isinstance(in_tok, (int, float)) else None,
+            output_tokens=int(out_tok) if isinstance(out_tok, (int, float)) else None,
         )
 
     async def health_check(self) -> dict[str, Any]:
@@ -218,10 +225,8 @@ class SarvamProvider(OpenAICompatibleProvider):
             "temperature": self.config.temperature,
             "max_tokens": self.config.max_tokens,
         }
-        if self.config.top_p is not None:
-            payload["top_p"] = self.config.top_p
-        # Sarvam V2 supports top-level `reasoning_effort`, but rejects llama-server-only
-        # fields (`top_k`, `chat_template_kwargs`, `reasoning_budget`).
+        # Sarvam docs recommend tuning either `temperature` or `top_p`, not both,
+        # and reject llama-server-only fields (`top_k`, `chat_template_kwargs`, `reasoning_budget`).
         if self.config.reasoning_effort is not None:
             payload["reasoning_effort"] = self.config.reasoning_effort
         if tools:

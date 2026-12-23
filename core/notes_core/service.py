@@ -405,6 +405,7 @@ class NotesService:
         after: str | None = None,
         before: str | None = None,
         limit: int = 10,
+        min_vector_score: float = 0.0,
     ) -> list[SearchResult]:
         shelf_id: str | None = None
         if shelf:
@@ -417,6 +418,7 @@ class NotesService:
             after=after,
             before=before,
             limit=limit,
+            min_vector_score=min_vector_score,
         )
 
     # ── Prompt resolution helper ──────────────────────────────────────────────

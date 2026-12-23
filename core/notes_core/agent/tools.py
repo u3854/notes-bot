@@ -64,12 +64,17 @@ def _resolve_tz(tz_name: str | None) -> tzinfo:
         return UTC
 
 
-def normalize_tool_timestamp(raw: str, tz_name: str | None) -> str:
+def normalize_tool_timestamp(
+    raw: str, tz_name: str | None, *, end_of_day: bool = False
+) -> str:
     """Parse ISO timestamp; naive values use the user's local timezone and convert to UTC."""
     cleaned = raw.strip()
+    is_date_only = len(cleaned) == 10 and "T" not in cleaned and " " not in cleaned
     if cleaned.endswith("Z"):
         cleaned = cleaned[:-1] + "+00:00"
     dt = datetime.fromisoformat(cleaned)
+    if is_date_only and end_of_day:
+        dt = dt.replace(hour=23, minute=59, second=59)
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=_resolve_tz(tz_name))
     return format_iso_utc(dt)
@@ -90,24 +95,69 @@ def _fn(name: str, description: str, properties: dict[str, Any], required: list[
     }
 
 
+# Empirically calibrated for BAAI/bge-small-en-v1.5 (unrelated text scores ~0.45-0.60).
+# Exact FTS5 keyword matches are always returned regardless of vector score.
+AGENT_MIN_VECTOR_SCORE = 0.62
+
 # Note: Intentionally NO create_shelf / delete_shelf tools — shelves are agent-immutable.
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     _fn(
-        "search_items",
-        "Search Library, Calendar, To-dos, Reminders.",
+        "list_events",
+        "List Calendar events by local YYYY-MM-DD range and/or fuzzy query (e.g. 'birthday').",
         {
+            "start_date": {"type": "string"},
+            "end_date": {"type": "string"},
             "query": {"type": "string"},
-            "entity_types": {
-                "type": "array",
-                "items": {
-                    "type": "string",
-                    "enum": ["shelf", "book", "page", "event", "todo", "rem"],
-                },
+            "limit": {"type": "integer", "default": 10},
+        },
+        required=[],
+    ),
+    _fn(
+        "list_reminders",
+        "List Reminders by status (default 'active'), optional local date (YYYY-MM-DD), or query.",
+        {
+            "status": {
+                "type": "string",
+                "enum": ["active", "triggered", "dismissed", "completed", "all"],
+                "default": "active",
+            },
+            "date": {"type": "string"},
+            "query": {"type": "string"},
+            "limit": {"type": "integer", "default": 10},
+        },
+        required=[],
+    ),
+    _fn(
+        "list_todos",
+        "List To-dos by status (default 'open'), optional shelf, or query.",
+        {
+            "status": {
+                "type": "string",
+                "enum": ["open", "done", "cancelled", "all"],
+                "default": "open",
             },
             "shelf": {"type": "string"},
+            "query": {"type": "string"},
+            "limit": {"type": "integer", "default": 10},
+        },
+        required=[],
+    ),
+    _fn(
+        "search_library",
+        "Hybrid search across Library Pages and Books only.",
+        {
+            "query": {"type": "string"},
+            "shelf": {"type": "string"},
             "tags": {"type": "array", "items": {"type": "string"}},
-            "after": {"type": "string"},
-            "before": {"type": "string"},
+            "limit": {"type": "integer", "default": 10},
+        },
+        required=["query"],
+    ),
+    _fn(
+        "search_all",
+        "Cross-category fuzzy search (pages, books, events, todos, reminders; excludes shelves).",
+        {
+            "query": {"type": "string"},
             "limit": {"type": "integer", "default": 10},
         },
         required=["query"],
@@ -326,14 +376,127 @@ class ToolDispatcher:
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
-    def _tool_search_items(self, args: dict[str, Any]) -> list[dict[str, Any]]:
-        results = self.service.search(
+    def _tool_list_events(self, args: dict[str, Any]) -> list[dict[str, Any]]:
+        tz_name = self.service.get_settings().default_timezone
+        after = (
+            normalize_tool_timestamp(args["start_date"], tz_name)
+            if args.get("start_date")
+            else None
+        )
+        before = (
+            normalize_tool_timestamp(args["end_date"], tz_name, end_of_day=True)
+            if args.get("end_date")
+            else None
+        )
+        limit = int(args.get("limit", 10))
+        query = (args.get("query") or "").strip()
+        if not query:
+            events = self.service.calendar.list_events(after=after, before=before)
+            return [e.model_dump() for e in events[:limit]]
+        hits = self.service.search(
+            query,
+            entity_types=["event"],
+            after=after,
+            before=before,
+            limit=limit,
+            min_vector_score=AGENT_MIN_VECTOR_SCORE,
+        )
+        return [self.service.calendar.get_event(h.pointer).model_dump() for h in hits]
+
+    def _tool_list_reminders(self, args: dict[str, Any]) -> list[dict[str, Any]]:
+        tz_name = self.service.get_settings().default_timezone
+        raw_status = (args.get("status") or "active").strip().lower()
+        status_filter = None if raw_status == "all" else raw_status
+        date_arg = (args.get("date") or "").strip()
+        after = normalize_tool_timestamp(date_arg, tz_name) if date_arg else None
+        before = (
+            normalize_tool_timestamp(date_arg, tz_name, end_of_day=True) if date_arg else None
+        )
+        limit = int(args.get("limit", 10))
+        query = (args.get("query") or "").strip()
+        if not query:
+            rems = self.service.reminders.list_reminders(status=status_filter)
+            if after:
+                rems = [r for r in rems if r.trigger_at >= after]
+            if before:
+                rems = [r for r in rems if r.trigger_at <= before]
+            return [r.model_dump() for r in rems[:limit]]
+        hits = self.service.search(
+            query,
+            entity_types=["rem"],
+            after=after,
+            before=before,
+            limit=limit,
+            min_vector_score=AGENT_MIN_VECTOR_SCORE,
+        )
+        out: list[dict[str, Any]] = []
+        for h in hits:
+            rec = self.service.reminders.get_reminder(h.pointer)
+            if status_filter is None or rec.status == status_filter:
+                out.append(rec.model_dump())
+        return out
+
+    def _tool_list_todos(self, args: dict[str, Any]) -> list[dict[str, Any]]:
+        raw_status = (args.get("status") or "open").strip().lower()
+        status_filter = None if raw_status == "all" else raw_status
+        shelf = args.get("shelf")
+        limit = int(args.get("limit", 10))
+        query = (args.get("query") or "").strip()
+        if not query:
+            todos = self.service.todos.list_todos(status=status_filter, shelf=shelf)
+            return [t.model_dump() for t in todos[:limit]]
+        hits = self.service.search(
+            query,
+            entity_types=["todo"],
+            shelf=shelf,
+            limit=limit,
+            min_vector_score=AGENT_MIN_VECTOR_SCORE,
+        )
+        out: list[dict[str, Any]] = []
+        for h in hits:
+            rec = self.service.todos.get_todo(h.pointer)
+            if status_filter is None or rec.status == status_filter:
+                out.append(rec.model_dump())
+        return out
+
+    def _tool_search_library(self, args: dict[str, Any]) -> list[dict[str, Any]]:
+        hits = self.service.search(
             args["query"],
+            entity_types=["page", "book"],
+            shelf=args.get("shelf"),
+            tags=args.get("tags"),
+            limit=int(args.get("limit", 10)),
+            min_vector_score=AGENT_MIN_VECTOR_SCORE,
+        )
+        return [self.service.get_entity_dict(h.pointer) for h in hits]
+
+    def _tool_search_all(self, args: dict[str, Any]) -> list[dict[str, Any]]:
+        hits = self.service.search(
+            args["query"],
+            entity_types=["page", "book", "event", "todo", "rem"],
+            limit=int(args.get("limit", 10)),
+            min_vector_score=AGENT_MIN_VECTOR_SCORE,
+        )
+        return [self.service.get_entity_dict(h.pointer) for h in hits]
+
+    def _tool_search_items(self, args: dict[str, Any]) -> list[dict[str, Any]]:
+        """Legacy internal helper kept for backwards compatibility in tests/callers."""
+        tz_name = self.service.get_settings().default_timezone
+        after = (
+            normalize_tool_timestamp(args["after"], tz_name) if args.get("after") else None
+        )
+        before = (
+            normalize_tool_timestamp(args["before"], tz_name, end_of_day=True)
+            if args.get("before")
+            else None
+        )
+        results = self.service.search(
+            args.get("query") or "",
             entity_types=args.get("entity_types"),
             shelf=args.get("shelf"),
             tags=args.get("tags"),
-            after=args.get("after"),
-            before=args.get("before"),
+            after=after,
+            before=before,
             limit=int(args.get("limit", 10)),
         )
         return [r.model_dump() for r in results]

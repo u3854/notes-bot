@@ -89,12 +89,18 @@ struct SettingsView: View {
                         if llmMaxTokens < 1024 {
                             llmMaxTokens = 1024
                         }
+                        if llmTemperature == 1.0 && reasoningEffort == "none" {
+                            llmTemperature = 0.6
+                        }
                     } else if newVal == "openai_compatible" {
                         if llmBaseURL.contains("api.sarvam.ai") {
                             llmBaseURL = "http://127.0.0.1:9931/v1"
                         }
                         if llmModel.hasPrefix("sarvam-") {
                             llmModel = "local-model"
+                        }
+                        if llmTemperature == 0.6 {
+                            llmTemperature = 1.0
                         }
                     }
                 }

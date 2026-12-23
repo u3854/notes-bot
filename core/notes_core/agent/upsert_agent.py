@@ -102,6 +102,8 @@ class UpsertAgent:
             action: str | None = None,
             summary: str = "",
             duration_ms: int = 0,
+            input_tokens: int | None = None,
+            output_tokens: int | None = None,
         ) -> None:
             if trace_entries is not None:
                 trace_entries.append(
@@ -113,6 +115,8 @@ class UpsertAgent:
                         "action": action,
                         "summary": summary,
                         "duration_ms": duration_ms,
+                        "input_tokens": input_tokens,
+                        "output_tokens": output_tokens,
                     }
                 )
 
@@ -230,7 +234,7 @@ class UpsertAgent:
 
         # 7. Focused 1-shot LLM decision over {candidate, related_items}
         t_decide = time.perf_counter()
-        decision = await self._decide(
+        decision, in_tok, out_tok = await self._decide_with_usage(
             entity_kind="page",
             candidate={"shelf": shelf, "title": title, "body": body, "tags": tags or []},
             related_items=list(related_map.values()),
@@ -243,6 +247,8 @@ class UpsertAgent:
             action=decision.action,
             summary=decision.target_pointer or decision.reason,
             duration_ms=int((time.perf_counter() - t_decide) * 1000),
+            input_tokens=in_tok,
+            output_tokens=out_tok,
         )
         logger.info("UpsertAgent(page) decision: %s", decision.model_dump())
 
@@ -360,6 +366,8 @@ class UpsertAgent:
             action: str | None = None,
             summary: str = "",
             duration_ms: int = 0,
+            input_tokens: int | None = None,
+            output_tokens: int | None = None,
         ) -> None:
             if trace_entries is not None:
                 trace_entries.append(
@@ -371,6 +379,8 @@ class UpsertAgent:
                         "action": action,
                         "summary": summary,
                         "duration_ms": duration_ms,
+                        "input_tokens": input_tokens,
+                        "output_tokens": output_tokens,
                     }
                 )
 
@@ -481,7 +491,7 @@ class UpsertAgent:
             return {"ok": True, "action": "create_new", "result": book.model_dump()}
 
         t_decide = time.perf_counter()
-        decision = await self._decide(
+        decision, in_tok, out_tok = await self._decide_with_usage(
             entity_kind="book",
             candidate={
                 "shelf": shelf,
@@ -499,6 +509,8 @@ class UpsertAgent:
             action=decision.action,
             summary=decision.target_pointer or decision.reason,
             duration_ms=int((time.perf_counter() - t_decide) * 1000),
+            input_tokens=in_tok,
+            output_tokens=out_tok,
         )
         logger.info("UpsertAgent(book) decision: %s", decision.model_dump())
 
@@ -595,14 +607,14 @@ class UpsertAgent:
             ),
         }
 
-    async def _decide(
+    async def _decide_with_usage(
         self,
         *,
         entity_kind: Literal["page", "book"],
         candidate: dict[str, Any],
         related_items: list[dict[str, Any]],
         auto_update: bool,
-    ) -> UpsertDecision:
+    ) -> tuple[UpsertDecision, int | None, int | None]:
         provider = self._provider_getter()
         messages = [
             {"role": "system", "content": _upsert_system_prompt(auto_update)},
@@ -631,14 +643,31 @@ class UpsertAgent:
                 lines = lines[:-1]
             raw = "\n".join(lines).strip()
         try:
-            return UpsertDecision.model_validate_json(raw)
+            decision = UpsertDecision.model_validate_json(raw)
         except ValidationError:
             logger.warning("UpsertAgent returned invalid JSON (%r); falling back to ask_user.", raw)
-            return UpsertDecision(
+            decision = UpsertDecision(
                 action="ask_user",
                 target_pointer=related_items[0]["pointer"],
                 reason="Found closely related item; confirm whether to update or save new.",
             )
+        return decision, completion.input_tokens, completion.output_tokens
+
+    async def _decide(
+        self,
+        *,
+        entity_kind: Literal["page", "book"],
+        candidate: dict[str, Any],
+        related_items: list[dict[str, Any]],
+        auto_update: bool,
+    ) -> UpsertDecision:
+        decision, _, _ = await self._decide_with_usage(
+            entity_kind=entity_kind,
+            candidate=candidate,
+            related_items=related_items,
+            auto_update=auto_update,
+        )
+        return decision
 
 
 def _find_hard_blocker(

@@ -241,6 +241,7 @@ class SearchIndex:
         after: str | None = None,
         before: str | None = None,
         limit: int = 10,
+        min_vector_score: float = 0.0,
     ) -> list[SearchResult]:
         clean_query = query.strip()
         after_iso = format_iso_utc(parse_iso_utc(after)) if after else None
@@ -302,7 +303,9 @@ class SearchIndex:
 
             # 3. Dense vector ranking (sqlite-vec when active, else cosine over search_embeddings)
             if query_vec is not None:
-                vec_hits = self._vector_search(conn, query_vec, candidate_limit)
+                vec_hits = self._vector_search(
+                    conn, query_vec, candidate_limit, min_score=min_vector_score
+                )
 
             # 4. Reciprocal Rank Fusion (RRF)
             rrf_scores: dict[int, float] = {}
@@ -373,10 +376,15 @@ class SearchIndex:
             return results[:limit]
 
     def _vector_search(
-        self, conn: sqlite3.Connection, query_vec: list[float], limit: int
+        self,
+        conn: sqlite3.Connection,
+        query_vec: list[float],
+        limit: int,
+        *,
+        min_score: float = 0.0,
     ) -> list[int]:
         dim = len(query_vec)
-        if self.db.vec_enabled and self.db.vec_dim == dim:
+        if self.db.vec_enabled and self.db.vec_dim == dim and min_score <= 0.0:
             try:
                 rows = conn.execute(
                     """
@@ -391,16 +399,17 @@ class SearchIndex:
             except Exception as exc:
                 logger.warning("sqlite-vec query failed (%s); using cosine fallback.", exc)
 
-        # Fallback: exact cosine scan over stored float32 blobs
+        # Exact cosine scan over stored float32 blobs (applies min_score floor cleanly)
         rows = conn.execute(
             "SELECT doc_id, dim, vector FROM search_embeddings WHERE dim = ?",
             (dim,),
         ).fetchall()
         scored: list[tuple[float, int]] = []
+        floor = min_score if min_score > 0.0 else 0.0
         for r in rows:
             vec = _unpack_f32(r["vector"], int(r["dim"]))
             sim = _cosine_similarity(query_vec, vec)
-            if sim > 0.0:
+            if (min_score > 0.0 and sim >= floor) or (min_score <= 0.0 and sim > 0.0):
                 scored.append((sim, int(r["doc_id"])))
         scored.sort(key=lambda pair: pair[0], reverse=True)
         return [doc_id for _, doc_id in scored[:limit]]

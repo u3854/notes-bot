@@ -166,7 +166,22 @@ async def test_upsert_book_conservative_overlap_and_orchestrator_wiring(tmp_path
 
     mock = MockLLMProvider(
         responses=[
-            # 1. Main agent chooses upsert_book
+            # 1. Main planner delegates to library
+            LLMCompletion(
+                content=json.dumps(
+                    {
+                        "mode": "delegate",
+                        "tasks": [
+                            {
+                                "domain": "library",
+                                "instruction": "Create book Media CLI Tools in work with ffmpeg.",
+                            }
+                        ],
+                        "reply": None,
+                    }
+                )
+            ),
+            # 2. Library sub-agent chooses upsert_book
             LLMCompletion(
                 tool_calls=[
                     ToolCall(
@@ -181,7 +196,7 @@ async def test_upsert_book_conservative_overlap_and_orchestrator_wiring(tmp_path
                     )
                 ]
             ),
-            # 2. UpsertAgent sub-agent suggests updating existing book -> downgraded to ask_user
+            # 3. UpsertAgent sub-agent suggests updating existing book -> downgraded to ask_user
             LLMCompletion(
                 content=json.dumps(
                     {
@@ -189,12 +204,6 @@ async def test_upsert_book_conservative_overlap_and_orchestrator_wiring(tmp_path
                         "target_pointer": book.pointer,
                         "reason": "Overlaps existing Media Tools book.",
                     }
-                )
-            ),
-            # 3. Main agent formatting pass leaves prompt null; orchestrator backfills it
-            LLMCompletion(
-                content=json.dumps(
-                    {"response": "Found similar book.", "prompt": None, "output": []}
                 )
             ),
         ]
@@ -208,7 +217,8 @@ async def test_upsert_book_conservative_overlap_and_orchestrator_wiring(tmp_path
     assert resp.prompt.payload["action"] == "upsert_book"
     assert resp.prompt.payload.get("prompt_id") is not None
     assert len(svc.library.list_books()) == 1
-    assert any(t.agent_id == "main" and t.tool == "upsert_book" for t in resp.trace)
+    assert any(t.agent_id == "main" and t.tool == "plan" for t in resp.trace)
+    assert any(t.agent_id == "library" and t.tool == "upsert_book" for t in resp.trace)
     assert any(t.agent_id == "upsert" and t.tool == "search_related" for t in resp.trace)
     assert any(t.agent_id == "upsert" and t.tool == "decide" for t in resp.trace)
 
@@ -336,6 +346,17 @@ async def test_request_delete_page_and_mechanical_confirm_actions(tmp_path):
     mock = MockLLMProvider(
         responses=[
             LLMCompletion(
+                content=json.dumps(
+                    {
+                        "mode": "delegate",
+                        "tasks": [
+                            {"domain": "library", "instruction": f"Delete page {page.pointer}."}
+                        ],
+                        "reply": None,
+                    }
+                )
+            ),
+            LLMCompletion(
                 tool_calls=[
                     ToolCall(
                         id="del1",
@@ -343,9 +364,6 @@ async def test_request_delete_page_and_mechanical_confirm_actions(tmp_path):
                         arguments={"pointer": page.pointer},
                     )
                 ]
-            ),
-            LLMCompletion(
-                content=json.dumps({"response": "Confirm deletion?", "prompt": None, "output": []})
             ),
         ]
     )

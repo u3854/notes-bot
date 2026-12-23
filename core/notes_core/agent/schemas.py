@@ -74,6 +74,8 @@ class ToolTraceEntry(BaseModel):
     action: str | None = None
     summary: str = ""
     duration_ms: int = 0
+    input_tokens: int | None = None
+    output_tokens: int | None = None
 
 
 class AgentResponse(BaseModel):
@@ -81,9 +83,8 @@ class AgentResponse(BaseModel):
 
     response: str = Field(
         default="",
-        max_length=120,
         description=(
-            "Ultra-brief status phrase only (e.g. 'Saved.', 'Found 1 note.', '42.', "
+            "Brief status phrase only (e.g. 'Saved.', 'Found 1 note.', '42.', "
             "'Shelves are user-managed.'). NEVER repeat note bodies or commands here."
         ),
     )

@@ -17,9 +17,9 @@ def test_full_api_lifecycle(tmp_path):
             LLMCompletion(
                 content=json.dumps(
                     {
-                        "response": "Saved your note.",
-                        "prompt": None,
-                        "output": [],
+                        "mode": "reply",
+                        "tasks": [],
+                        "reply": "Saved your note.",
                     }
                 )
             )

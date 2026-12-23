@@ -196,13 +196,19 @@ private struct TurnResultCard: View {
                 Spacer(minLength: 8)
 
                 if !entry.response.trace.isEmpty {
+                    let totalIn = entry.response.trace.compactMap(\.inputTokens).reduce(0, +)
+                    let totalOut = entry.response.trace.compactMap(\.outputTokens).reduce(0, +)
+                    let hasTokens = entry.response.trace.contains {
+                        $0.inputTokens != nil || $0.outputTokens != nil
+                    }
+                    let tokenSuffix = hasTokens ? " · \(totalIn + totalOut) tok" : ""
                     Button {
                         withAnimation(.easeInOut(duration: 0.15)) { showTrace.toggle() }
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: showTrace ? "chevron.down" : "chevron.right")
                                 .font(.caption2)
-                            Text("Trace · \(entry.response.trace.count) step\(entry.response.trace.count == 1 ? "" : "s")")
+                            Text("Trace · \(entry.response.trace.count) step\(entry.response.trace.count == 1 ? "" : "s")\(tokenSuffix)")
                                 .font(.caption2.weight(.medium))
                         }
                         .foregroundStyle(.secondary)
@@ -241,6 +247,15 @@ private struct TurnResultCard: View {
                                         .clipShape(Capsule())
                                 }
                                 Spacer()
+                                if step.inputTokens != nil || step.outputTokens != nil {
+                                    Text("\(step.inputTokens ?? 0) in · \(step.outputTokens ?? 0) out")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1)
+                                        .background(Color.secondary.opacity(0.1))
+                                        .clipShape(Capsule())
+                                }
                                 Text("\(step.durationMs) ms")
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(.secondary)
@@ -288,7 +303,13 @@ private struct TurnResultCard: View {
     private func agentColor(_ agentId: String) -> Color {
         switch agentId {
         case "main": return .blue
+        case "library": return .indigo
         case "upsert": return .purple
+        case "calendar": return .teal
+        case "todo": return .green
+        case "reminder": return .orange
+        case "search": return .cyan
+        case "math": return .pink
         default: return .secondary
         }
     }
@@ -378,7 +399,10 @@ private struct OutputItemCard: View {
             return DateFormatters.formatDisplayWithRelative(raw)
         }
         if item.kind == "event_card", let start = item.meta["start_at"]?.stringValue {
-            return DateFormatters.formatDisplayWithRelative(start)
+            return DateFormatters.formatEventRange(
+                startRaw: start,
+                endRaw: item.meta["end_at"]?.stringValue
+            )
         }
         if item.kind == "todo_card", let due = item.meta["due_at"]?.stringValue {
             return "Due \(DateFormatters.formatDisplayWithRelative(due))"

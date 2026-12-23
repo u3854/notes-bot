@@ -12,6 +12,14 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import ValidationError
 
+from notes_core.agent.planner import (
+    ExecutionPlan,
+    PlannedTask,
+    build_planner_prompt,
+    build_subagent_prompt,
+    get_domain_tools,
+    parse_execution_plan,
+)
 from notes_core.agent.providers import LLMProvider, build_llm_provider
 from notes_core.agent.schemas import (
     AgentPrompt,
@@ -19,14 +27,10 @@ from notes_core.agent.schemas import (
     OutputItem,
     PromptOption,
     ToolTraceEntry,
-    build_response_schema,
     enforce_suggestion_toggles,
-    get_allowed_prompt_kinds,
 )
-from notes_core.agent.tool_router import ToolRouter
 from notes_core.agent.tools import TOOL_DEFINITIONS, ToolDispatcher
 from notes_core.agent.upsert_agent import UpsertAgent
-from notes_core.config import SuggestionToggles
 from notes_core.scheduler import EventHub
 from notes_core.service import NotesService
 
@@ -84,52 +88,18 @@ def _format_time_context(tz_name: str | None, now_utc: datetime | None = None) -
 
 def build_system_prompt(
     shelves: list[str],
-    toggles: SuggestionToggles,
+    toggles: Any = None,
     *,
     timezone_name: str | None = "local",
     now_utc: datetime | None = None,
 ) -> str:
-    allowed_kinds = ", ".join(get_allowed_prompt_kinds(toggles))
-    shelf_list = ", ".join(shelves) if shelves else "(none)"
+    """Backwards-compatible helper returning the main planner system prompt."""
     time_ctx = _format_time_context(timezone_name, now_utc=now_utc)
-
-    return (
-        f"You are notes-bot, a concise user-driven notekeeper.\n"
-        f"{time_ctx}\n"
-        f"Shelves (immutable): {shelf_list}\n"
-        "Entities: shelf:<slug>, book:<shelf>/<slug>, page:<shelf>/<slug>, "
-        "event:<YYYY-MM-DD>/<slug> (no reminders), todo:<scope>/<slug>, "
-        "rem:<YYYY-MM-DD>/<slug>.\n"
-        "Strict rules:\n"
-        "- For relative reminders ('in 10 minutes', 'in 2 hours'), pass delay_minutes "
-        "to create_reminder instead of trigger_at.\n"
-        "- For wall-clock dates/times ('tomorrow 9 AM', 'next Monday'), pass local ISO time "
-        "in the user's timezone WITHOUT 'Z' (or with offset) — NEVER put 'Z' on a local time.\n"
-        "- Do ONLY what was asked; once it succeeds, respond immediately with NO more tool calls.\n"
-        "- NEVER search, list books/shelves, or link pages unless the user explicitly asked to "
-        "find or link an existing item.\n"
-        "- ONLY call upsert_page/upsert_book/request_delete_page/create_todo/"
-        "create_reminder/create_event when explicitly asked.\n"
-        "- Use upsert_page for both saving new pages and updating existing ones "
-        "(pass target_pointer when updating a known page).\n"
-        "- Same-topic pages are allowed on different shelves. Within one shelf, keep ONE "
-        "canonical page per topic and reuse its pointer across multiple books (do not "
-        "duplicate pages for different books).\n"
-        "- request_delete_page NEVER deletes immediately; it emits a confirmation prompt.\n"
-        "- Never invent extra reference notes, create shelves, use a todo as a workaround, "
-        "or persist casual chat.\n"
-        "- Put ALL retrieved/created content in `output` cards with exact pointers.\n"
-        "- Keep `response` to a tiny status phrase (≤8 words, e.g. 'Saved.', 'Found 1 note.'). "
-        "Never repeat note bodies/commands in `response`.\n"
-        "- Set `prompt` to null unless a user choice is needed.\n"
-        f"- Allowed prompt.kind: {allowed_kinds}.\n"
-        "When the tool result(s) answer the request, STOP calling tools and reply with one "
-        "short plain sentence (e.g. 'Done.')."
-    )
+    return build_planner_prompt(shelves, time_ctx)
 
 
 class AgentOrchestrator:
-    """Runs bounded tool-calling turns; keeps only an ephemeral sliding window in memory."""
+    """Two-step orchestrator: main planner emits typed subtasks; domain sub-agents execute."""
 
     def __init__(
         self,
@@ -146,7 +116,6 @@ class AgentOrchestrator:
         self.max_tool_iterations = max(1, max_tool_iterations)
         self.upsert_agent = UpsertAgent(service, provider_getter=self._get_provider)
         self.dispatcher = ToolDispatcher(service, upsert_agent=self.upsert_agent)
-        self.tool_router = ToolRouter(lambda: self.service.search_index.embedding_provider)
         self._history: deque[dict[str, str]] = deque(maxlen=max_ephemeral_turns * 2)
 
     def clear_ephemeral_history(self) -> None:
@@ -161,84 +130,284 @@ class AgentOrchestrator:
         settings = self.service.get_settings()
         toggles = settings.suggestions
         shelves = [s.pointer for s in self.service.library.list_shelves()]
-        schema = build_response_schema(toggles)
+        time_ctx = _format_time_context(settings.default_timezone)
         provider = self._get_provider()
 
-        messages: list[dict[str, Any]] = [
-            {
-                "role": "system",
-                "content": build_system_prompt(
-                    shelves,
-                    toggles,
-                    timezone_name=settings.default_timezone,
-                ),
-            },
+        turn_trace: list[ToolTraceEntry] = []
+
+        # Step 1: Main planner (no tools, strict ExecutionPlan JSON schema)
+        plan_messages: list[dict[str, Any]] = [
+            {"role": "system", "content": build_planner_prompt(shelves, time_ctx)},
             *list(self._history),
             {"role": "user", "content": user_message},
         ]
+        t_plan = time.perf_counter()
+        plan_completion = await provider.complete(
+            plan_messages,
+            tools=None,
+            json_schema=ExecutionPlan.model_json_schema(),
+        )
+        plan_ms = int((time.perf_counter() - t_plan) * 1000)
+        plan = parse_execution_plan(plan_completion.content or "")
 
-        selected_tools = self.tool_router.select_tools(user_message)
+        if plan is None:
+            raw_reply = _strip_code_fences(plan_completion.content or "")
+            if not raw_reply or _looks_like_json_leak(raw_reply):
+                raw_reply = "Could you clarify what you'd like to do?"
+            turn_trace.append(
+                ToolTraceEntry(
+                    agent_id="main",
+                    tool="plan",
+                    arguments={"message": user_message[:120]},
+                    ok=False,
+                    action="fallback",
+                    summary=raw_reply[:80],
+                    duration_ms=plan_ms,
+                    input_tokens=plan_completion.input_tokens,
+                    output_tokens=plan_completion.output_tokens,
+                )
+            )
+            return AgentResponse(response=raw_reply, prompt=None, output=[], trace=turn_trace)
+
+        if not plan.tasks:
+            if plan.mode == "delegate":
+                fallback_reply = "Could you clarify what you'd like me to do?"
+                turn_trace.append(
+                    ToolTraceEntry(
+                        agent_id="main",
+                        tool="plan",
+                        arguments={"mode": "delegate", "tasks": 0},
+                        ok=False,
+                        action="empty_plan",
+                        summary=fallback_reply,
+                        duration_ms=plan_ms,
+                        input_tokens=plan_completion.input_tokens,
+                        output_tokens=plan_completion.output_tokens,
+                    )
+                )
+                return AgentResponse(
+                    response=fallback_reply, prompt=None, output=[], trace=turn_trace
+                )
+            direct_reply = (plan.reply or "How can I help?").strip()
+            turn_trace.append(
+                ToolTraceEntry(
+                    agent_id="main",
+                    tool="plan",
+                    arguments={"mode": "reply", "tasks": 0},
+                    ok=True,
+                    action="direct",
+                    summary=direct_reply[:80],
+                    duration_ms=plan_ms,
+                    input_tokens=plan_completion.input_tokens,
+                    output_tokens=plan_completion.output_tokens,
+                )
+            )
+            self._history.append({"role": "user", "content": user_message})
+            self._history.append({"role": "assistant", "content": direct_reply})
+            return AgentResponse(response=direct_reply, prompt=None, output=[], trace=turn_trace)
+
+        plan_summary = " | ".join(f"{t.domain}: {t.instruction}" for t in plan.tasks)[:160]
+        turn_trace.append(
+            ToolTraceEntry(
+                agent_id="main",
+                tool="plan",
+                arguments={"mode": "delegate", "tasks": [t.model_dump() for t in plan.tasks]},
+                ok=True,
+                action="delegate",
+                summary=plan_summary,
+                duration_ms=plan_ms,
+                input_tokens=plan_completion.input_tokens,
+                output_tokens=plan_completion.output_tokens,
+            )
+        )
+
+        # Step 2: Run domain sub-agents sequentially with pointer handoff; no final summarizer.
+        all_tool_results: list[dict[str, Any]] = []
+        sub_replies: list[str] = []
+        handoff_pointers: list[str] = []
+        combined_output: list[OutputItem] = []
+        final_prompt: AgentPrompt | None = None
+
+        for task in plan.tasks:
+            sub_reply, sub_results, sub_trace = await self._run_subtask(
+                task,
+                provider=provider,
+                shelves=shelves,
+                time_ctx=time_ctx,
+                timezone_name=settings.default_timezone,
+                handoff_pointers=handoff_pointers,
+            )
+            turn_trace.extend(sub_trace)
+            all_tool_results.extend(sub_results)
+
+            sub_resp = AgentResponse(response=sub_reply, prompt=None, output=[])
+            sub_resp = _backfill_from_tool_results(
+                sub_resp, sub_results, service=self.service, hub=self.hub
+            )
+            sub_resp = _strip_hallucinated_tool_cards(sub_resp)
+            if sub_resp.prompt is not None:
+                final_prompt = sub_resp.prompt
+
+            seen_ptrs = {item.pointer for item in combined_output if item.pointer}
+            for item in sub_resp.output:
+                if item.pointer and item.pointer in seen_ptrs:
+                    continue
+                combined_output.append(item)
+                if item.pointer:
+                    seen_ptrs.add(item.pointer)
+                    if item.pointer not in handoff_pointers:
+                        handoff_pointers.append(item.pointer)
+
+            for r in sub_results:
+                res_obj = (r.get("output") or {}).get("result")
+                if isinstance(res_obj, dict) and isinstance(res_obj.get("pointer"), str):
+                    p = res_obj["pointer"]
+                    if p not in handoff_pointers:
+                        handoff_pointers.append(p)
+                elif isinstance(res_obj, list):
+                    for item in res_obj[:5]:
+                        if isinstance(item, dict) and isinstance(item.get("pointer"), str):
+                            p = item["pointer"]
+                            if p not in handoff_pointers:
+                                handoff_pointers.append(p)
+
+            if sub_reply:
+                sub_replies.append(sub_reply)
+
+        combined_reply = " ".join(sub_replies).strip()
+        if not combined_reply:
+            combined_reply = _summarize_tool_results(all_tool_results)
+
+        enforced = AgentResponse(
+            response=combined_reply,
+            prompt=final_prompt,
+            output=combined_output,
+            trace=turn_trace,
+        )
+        enforced = enforce_suggestion_toggles(enforced, toggles)
+
+        # Keep compact ephemeral window in RAM only (never written to Library).
+        tools_used = list(dict.fromkeys(e["tool"] for e in all_tool_results if e.get("tool")))
+        compact_reply = enforced.response
+        if tools_used:
+            compact_reply = f"[via {', '.join(tools_used)}] {compact_reply}"
+        if handoff_pointers:
+            compact_reply = f"{compact_reply} [pointers: {', '.join(handoff_pointers[:6])}]"
+        self._history.append({"role": "user", "content": user_message})
+        self._history.append({"role": "assistant", "content": compact_reply})
+        return enforced
+
+    async def _run_subtask(
+        self,
+        task: PlannedTask,
+        *,
+        provider: LLMProvider,
+        shelves: list[str],
+        time_ctx: str,
+        timezone_name: str,
+        handoff_pointers: list[str],
+    ) -> tuple[str, list[dict[str, Any]], list[ToolTraceEntry]]:
+        domain_tools = get_domain_tools(task.domain)
+        messages: list[dict[str, Any]] = [
+            {
+                "role": "system",
+                "content": build_subagent_prompt(
+                    task.domain,
+                    shelves,
+                    time_ctx,
+                    handoff_pointers=handoff_pointers,
+                ),
+            },
+            {"role": "user", "content": task.instruction},
+        ]
+
         final_content: str | None = None
-        turn_tool_results: list[dict[str, Any]] = []
-        turn_trace: list[ToolTraceEntry] = []
+        sub_tool_results: list[dict[str, Any]] = []
+        sub_trace: list[ToolTraceEntry] = []
+
         for _ in range(self.max_tool_iterations):
-            # Never combine `tools` and `json_schema` in the same request —
-            # llama-server rejects requests that supply both together.
+            t_llm = time.perf_counter()
             completion = await provider.complete(
                 messages,
-                tools=selected_tools,
+                tools=domain_tools,
                 json_schema=None,
             )
+            llm_ms = int((time.perf_counter() - t_llm) * 1000)
             if not completion.tool_calls:
                 final_content = completion.content or ""
+                if completion.input_tokens is not None or completion.output_tokens is not None:
+                    sub_trace.append(
+                        ToolTraceEntry(
+                            agent_id=task.domain,
+                            tool="reply",
+                            ok=True,
+                            action="reply",
+                            summary=_strip_code_fences(final_content)[:80],
+                            duration_ms=llm_ms,
+                            input_tokens=completion.input_tokens,
+                            output_tokens=completion.output_tokens,
+                        )
+                    )
                 break
 
-            assistant_tool_msg: dict[str, Any] = {
-                "role": "assistant",
-                "content": completion.content or "",
-                "tool_calls": [
-                    {
-                        "id": tc.id,
-                        "type": "function",
-                        "function": {
-                            "name": tc.name,
-                            "arguments": json.dumps(tc.arguments),
-                        },
-                    }
-                    for tc in completion.tool_calls
-                ],
-            }
-            messages.append(assistant_tool_msg)
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": completion.content or "",
+                    "tool_calls": [
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": json.dumps(tc.arguments),
+                            },
+                        }
+                        for tc in completion.tool_calls
+                    ],
+                }
+            )
 
             all_terminal_ok = True
-            for tc in completion.tool_calls:
-                logger.info("Agent tool call: [main] %s(%s)", tc.name, tc.arguments)
-                sub_trace: list[dict[str, Any]] = []
+            for idx, tc in enumerate(completion.tool_calls):
+                logger.info("Sub-agent [%s] tool call: %s(%s)", task.domain, tc.name, tc.arguments)
+                nested_trace: list[dict[str, Any]] = []
                 t0 = time.perf_counter()
                 tool_result = await self.dispatcher.adispatch(
-                    tc.name, tc.arguments, trace_entries=sub_trace
+                    tc.name, tc.arguments, trace_entries=nested_trace
                 )
                 duration_ms = int((time.perf_counter() - t0) * 1000)
                 logger.info(
-                    "Agent tool result: [main] %s -> ok=%s action=%s (%dms)",
+                    "Sub-agent [%s] result: %s -> ok=%s action=%s (%dms)",
+                    task.domain,
                     tc.name,
                     tool_result.get("ok"),
                     tool_result.get("action"),
                     duration_ms,
                 )
-                turn_tool_results.append({"tool": tc.name, "output": tool_result})
-                turn_trace.append(
+                sub_tool_results.append({"tool": tc.name, "output": tool_result})
+                sub_trace.append(
                     _build_trace_entry(
-                        tc.name, tc.arguments, tool_result, duration_ms, agent_id="main"
+                        tc.name,
+                        tc.arguments,
+                        tool_result,
+                        duration_ms,
+                        agent_id=task.domain,
+                        input_tokens=completion.input_tokens if idx == 0 else None,
+                        output_tokens=completion.output_tokens if idx == 0 else None,
                     )
                 )
-                for st in sub_trace:
-                    turn_trace.append(ToolTraceEntry.model_validate(st))
+                for st in nested_trace:
+                    sub_trace.append(ToolTraceEntry.model_validate(st))
                 messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": tc.id,
-                        "content": json.dumps(_compact_tool_result_for_llm(tool_result)),
+                        "content": json.dumps(
+                            _compact_tool_result_for_llm(
+                                tool_result, timezone_name=timezone_name
+                            )
+                        ),
                     }
                 )
                 if tc.name not in TERMINAL_TOOLS or not (
@@ -249,64 +418,8 @@ class AgentOrchestrator:
             if all_terminal_ok:
                 break
 
-        # If the model already emitted valid schema JSON on exit, skip an extra round-trip.
-        parsed = _try_parse_agent_response(final_content) if final_content else None
-        has_proactive_toggles = (
-            toggles.suggest_save_note
-            or toggles.suggest_new_book
-            or toggles.suggest_new_shelf
-        )
-        if parsed is None and not has_proactive_toggles:
-            # All cards & confirm_action prompts are backfilled deterministically from
-            # turn_tool_results, so when proactive suggestion toggles are off we skip
-            # the extra Phase B schema round-trip (~1K tokens + 1 latency hop).
-            parsed = _parse_agent_response(final_content or "", turn_tool_results)
-        elif parsed is None:
-            # Lean formatting prompt (no redundant history or tool schemas) to fit 4K contexts.
-            format_context = {
-                "user_request": user_message,
-                "tool_results": turn_tool_results,
-                "draft_reply": final_content or "",
-                "allowed_prompt_kinds": get_allowed_prompt_kinds(toggles),
-            }
-            format_messages = [
-                {
-                    "role": "system",
-                    "content": (
-                        "Format the final answer strictly as JSON matching the schema. "
-                        "Keep `response` ultra-minimal (≤8 words, e.g. 'Saved.', 'Found 1 note.'); "
-                        "put actual content ONLY in `output` cards from tool_results. "
-                        "Set `prompt` to null unless a user decision is genuinely needed."
-                    ),
-                },
-                {"role": "user", "content": json.dumps(format_context)},
-            ]
-            completion = await provider.complete(
-                format_messages,
-                tools=None,
-                json_schema=schema,
-            )
-            parsed = _parse_agent_response(completion.content or "", turn_tool_results)
-        elif _looks_like_json_leak(parsed.response):
-            parsed = parsed.model_copy(
-                update={"response": _summarize_tool_results(turn_tool_results)}
-            )
-
-        enforced = enforce_suggestion_toggles(parsed, toggles)
-        enforced = _strip_hallucinated_tool_cards(enforced)
-        enforced = _backfill_from_tool_results(
-            enforced, turn_tool_results, service=self.service, hub=self.hub
-        )
-        enforced = enforced.model_copy(update={"trace": turn_trace})
-
-        # Keep compact ephemeral window in RAM only (never written to Library)
-        ptrs = [item.pointer for item in enforced.output if item.pointer]
-        compact_reply = enforced.response
-        if ptrs:
-            compact_reply = f"{compact_reply} [pointers: {', '.join(ptrs)}]"
-        self._history.append({"role": "user", "content": user_message})
-        self._history.append({"role": "assistant", "content": compact_reply})
-        return enforced
+        reply = _parse_agent_response(final_content or "", sub_tool_results).response.strip()
+        return reply, sub_tool_results, sub_trace
 
 
 _TOOL_NAMES: frozenset[str] = frozenset(t["function"]["name"] for t in TOOL_DEFINITIONS)
@@ -393,23 +506,65 @@ def _summarize_tool_results(turn_tool_results: list[dict[str, Any]]) -> str:
     if tool == "calculate" and out.get("ok"):
         val = (out.get("result") or {}).get("value")
         return f"{val}." if val is not None else "Calculated."
-    if tool == "search_items" and out.get("ok"):
+    if tool in {
+        "search_items",
+        "search_library",
+        "search_all",
+        "list_events",
+        "list_reminders",
+        "list_todos",
+        "list_books",
+        "list_shelves",
+    } and out.get("ok"):
         count = len(out.get("result") or [])
         return f"Found {count} item(s)."
     return "Done."
 
 
-def _compact_tool_result_for_llm(tool_result: dict[str, Any]) -> dict[str, Any]:
-    """Strip empty optional fields (e.g. `targets: []`) so models aren't baited to fill them."""
+_LLM_TIME_FIELDS = ("start_at", "end_at", "trigger_at", "due_at")
+_LLM_DROP_FIELDS = ("id", "created_at", "updated_at", "version", "shelf_id", "last_triggered_at")
+
+
+def _format_local_time_for_llm(raw: str, tz_name: str | None) -> str:
+    try:
+        cleaned = raw.strip()
+        if cleaned.endswith("Z"):
+            cleaned = cleaned[:-1] + "+00:00"
+        dt = datetime.fromisoformat(cleaned)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        tz, tz_label = _resolve_timezone(tz_name)
+        local_dt = dt.astimezone(tz)
+        return f"{local_dt.strftime('%Y-%m-%d %H:%M')} ({tz_label})"
+    except Exception:
+        return raw
+
+
+def _compact_item_for_llm(item: dict[str, Any], tz_name: str | None) -> dict[str, Any]:
+    cleaned: dict[str, Any] = {}
+    for k, v in item.items():
+        if k in _LLM_DROP_FIELDS or v is None or v == [] or v == "":
+            continue
+        if k in _LLM_TIME_FIELDS and isinstance(v, str):
+            cleaned[k] = _format_local_time_for_llm(v, tz_name)
+        else:
+            cleaned[k] = v
+    return cleaned
+
+
+def _compact_tool_result_for_llm(
+    tool_result: dict[str, Any], *, timezone_name: str | None = "local"
+) -> dict[str, Any]:
+    """Strip empty/internal fields and convert timestamps to local time for the LLM."""
     compact = dict(tool_result)
     res = compact.get("result")
     if isinstance(res, dict):
-        cleaned = {
-            k: v
-            for k, v in res.items()
-            if not (v is None or v == [] or v == "")
-        }
-        compact["result"] = cleaned
+        compact["result"] = _compact_item_for_llm(res, timezone_name)
+    elif isinstance(res, list):
+        compact["result"] = [
+            _compact_item_for_llm(item, timezone_name) if isinstance(item, dict) else item
+            for item in res
+        ]
     return compact
 
 
@@ -420,6 +575,8 @@ def _build_trace_entry(
     duration_ms: int,
     *,
     agent_id: str = "main",
+    input_tokens: int | None = None,
+    output_tokens: int | None = None,
 ) -> ToolTraceEntry:
     summary = ""
     res_obj = result.get("result")
@@ -443,6 +600,8 @@ def _build_trace_entry(
         action=result.get("action"),
         summary=summary,
         duration_ms=duration_ms,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
     )
 
 
@@ -481,8 +640,6 @@ def _parse_agent_response(
         fallback = _summarize_tool_results(turn_tool_results or [])
     else:
         fallback = cleaned
-        if len(fallback) > 120:
-            fallback = fallback[:117].rstrip() + "..."
     return AgentResponse(
         response=fallback,
         prompt=None,
@@ -491,7 +648,17 @@ def _parse_agent_response(
 
 
 _LOOKUP_TOOLS: frozenset[str] = frozenset(
-    {"search_items", "get_item", "list_shelves", "list_books"}
+    {
+        "search_items",
+        "search_library",
+        "search_all",
+        "list_events",
+        "list_reminders",
+        "list_todos",
+        "get_item",
+        "list_shelves",
+        "list_books",
+    }
 )
 _NO_CARD_TOOLS: frozenset[str] = frozenset(
     {"dismiss_reminder", "complete_todo", "resolve_event_occurrence", "request_delete_page"}
@@ -710,6 +877,8 @@ def _entity_dict_to_card(
         )
     if ptr.startswith("event:"):
         meta["start_at"] = data.get("start_at")
+        if data.get("end_at"):
+            meta["end_at"] = data["end_at"]
         return OutputItem(
             kind="event_card",
             pointer=ptr,
