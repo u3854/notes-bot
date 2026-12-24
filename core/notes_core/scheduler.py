@@ -84,7 +84,6 @@ class DeterministicScheduler:
             is_recurring = rem.recurrence is not None
             options = [
                 {"id": "complete", "label": "Done"},
-                {"id": "dismiss", "label": "Dismiss"},
             ]
             if is_recurring:
                 options.append({"id": "stop", "label": "Stop recurring"})

@@ -445,8 +445,7 @@ struct PendingPromptRecord: Codable, Sendable, Identifiable, Hashable {
         switch kind {
         case "reminder_due":
             return [
-                PromptOption(id: "complete", label: "Done"),
-                PromptOption(id: "dismiss", label: "Dismiss")
+                PromptOption(id: "complete", label: "Done")
             ]
         case "confirm_event_closure":
             return [
