@@ -115,6 +115,13 @@ struct MenuBarPopoverView: View {
                         .foregroundStyle(.secondary)
                 }
                 .padding(.vertical, 6)
+            } else if appState.pendingPrompts.count <= 2 {
+                VStack(spacing: 10) {
+                    ForEach(appState.pendingPrompts) { prompt in
+                        TrayPromptRow(prompt: prompt)
+                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
             } else {
                 ScrollView {
                     VStack(spacing: 10) {
@@ -122,8 +129,9 @@ struct MenuBarPopoverView: View {
                             TrayPromptRow(prompt: prompt)
                         }
                     }
+                    .padding(.vertical, 1)
                 }
-                .frame(maxHeight: 240)
+                .frame(height: 280)
             }
 
             Divider()
@@ -432,6 +440,7 @@ private struct TrayPromptRow: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(prompt.message)
                 .font(.callout.weight(.medium))
+                .fixedSize(horizontal: false, vertical: true)
                 .lineLimit(3)
 
             if let when = scheduledTimeText {
