@@ -59,7 +59,7 @@ def test_reminder_delay_minutes_and_naive_local_timestamp_conversion(tmp_path):
     after = datetime.now(UTC)
     assert res["ok"] is True
     compact = _compact_tool_result_for_llm(res, timezone_name="Asia/Kolkata")
-    assert "targets" not in compact["result"]
+    assert compact["result"]["targets"] == []
     assert "recurrence" not in compact["result"]
     assert "(Asia/Kolkata)" in compact["result"]["trigger_at"]
     compact_list = _compact_tool_result_for_llm(

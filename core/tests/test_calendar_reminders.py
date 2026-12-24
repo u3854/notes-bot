@@ -151,3 +151,98 @@ def test_todo_lifecycle_deactivates_reminders_cleanly(tmp_path):
     assert svc.reminders.get_reminder(rem_trig.pointer).status == "triggered"
 
     db.close()
+
+
+def test_strict_archived_boundary_and_exact_target_lookup(tmp_path):
+    from notes_core.agent.orchestrator import _compact_item_for_llm
+    from notes_core.agent.tools import ToolDispatcher
+
+    db = Database(tmp_path / "strict_archive.db")
+    svc = NotesService(db, embedding_provider=NullEmbeddingProvider())
+    disp = ToolDispatcher(svc)
+
+    svc.create_shelf("Work")
+    ev_past = svc.create_event("Past dentist visit", start_at="2020-01-10T10:00:00Z")
+    ev_mlp = svc.create_event("MLP class", start_at="2026-12-24T14:15:00Z")
+    todo_open = svc.create_todo("Open report", shelf="work")
+    todo_done = svc.create_todo("Finished report", shelf="work")
+    rem_active = svc.create_reminder(
+        "15 minutes before the MLP class",
+        trigger_at="2026-12-24T14:00:00Z",
+        targets=[],
+    )
+    rem_trig = svc.create_reminder(
+        "Check MLP slides",
+        trigger_at="2026-12-24T13:00:00Z",
+        targets=[ev_mlp.pointer],
+    )
+    rem_dismissed = svc.create_reminder(
+        "math class",
+        trigger_at="2026-12-23T15:00:00Z",
+        targets=[ev_mlp.pointer],
+    )
+
+    svc.update_reminder(rem_trig.pointer, status="triggered")
+    svc.update_reminder(rem_dismissed.pointer, status="dismissed")
+    svc.update_todo(todo_done.pointer, status="done")
+
+    # 1. list_reminders strictly excludes dismissed/completed even if caller passes status='all'
+    res_all = disp.dispatch("list_reminders", {"status": "all"})
+    assert res_all["ok"] is True
+    ptrs = {r["pointer"] for r in res_all["result"]}
+    assert ptrs == {rem_active.pointer, rem_trig.pointer}
+
+    # 2. Exact target lookup excludes unlinked title-match & dismissed reminder
+    res_target = disp.dispatch("list_reminders", {"target": ev_mlp.pointer})
+    assert res_target["ok"] is True
+    assert [r["pointer"] for r in res_target["result"]] == [rem_trig.pointer]
+
+    # 3. list_todos strictly excludes done/cancelled even if caller passes status='all'
+    res_todos = disp.dispatch("list_todos", {"status": "all"})
+    assert res_todos["ok"] is True
+    assert [t["pointer"] for t in res_todos["result"]] == [todo_open.pointer]
+
+    # 4. search_all excludes archived reminders & todos, keeps past events
+    res_rem_search = disp.dispatch("search_all", {"query": "math class"})
+    assert all(r["pointer"] != rem_dismissed.pointer for r in res_rem_search["result"])
+    res_todo_search = disp.dispatch("search_all", {"query": "Finished report"})
+    assert all(r["pointer"] != todo_done.pointer for r in res_todo_search["result"])
+    res_ev_search = disp.dispatch("search_all", {"query": "dentist"})
+    assert [r["pointer"] for r in res_ev_search["result"]] == [ev_past.pointer]
+
+    # 5. get_item strictly rejects archived items
+    res_get_archived = disp.dispatch("get_item", {"pointer": rem_dismissed.pointer})
+    assert res_get_archived["ok"] is False
+    res_get_done_todo = disp.dispatch("get_item", {"pointer": todo_done.pointer})
+    assert res_get_done_todo["ok"] is False
+
+    # 6. _compact_item_for_llm preserves targets=[] for unlinked reminders
+    compacted_unlinked = _compact_item_for_llm(rem_active.model_dump(), "UTC")
+    assert "targets" in compacted_unlinked
+    assert compacted_unlinked["targets"] == []
+    compacted_linked = _compact_item_for_llm(rem_trig.model_dump(), "UTC")
+    assert compacted_linked["targets"] == [ev_mlp.pointer]
+
+    # 7. Startup prune removes legacy archived rows from search_docs
+    svc.search_index.upsert_document(
+        entity_type="rem",
+        entity_id=rem_dismissed.id,
+        pointer=rem_dismissed.pointer,
+        title=rem_dismissed.message,
+        content="",
+        temporal_at=rem_dismissed.trigger_at,
+    )
+    pruned = svc.prune_archived_search_docs()
+    assert pruned == 1
+    with db.connection() as conn:
+        row = conn.execute(
+            "SELECT doc_id FROM search_docs WHERE entity_type = 'rem' AND entity_id = ?",
+            (rem_dismissed.id,),
+        ).fetchone()
+        assert row is None
+    assert all(
+        r["pointer"] != rem_dismissed.pointer
+        for r in disp.dispatch("search_all", {"query": "math class"})["result"]
+    )
+
+    db.close()

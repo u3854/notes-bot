@@ -6,7 +6,13 @@ from typing import Any, Literal
 
 from notes_core.config import RuntimeSettings
 from notes_core.db import Database
-from notes_core.lifecycle import on_todo_deleted, on_todo_status_changed
+from notes_core.lifecycle import (
+    ARCHIVED_REMINDER_STATUSES,
+    ARCHIVED_TODO_STATUSES,
+    is_archived_entity,
+    on_todo_deleted,
+    on_todo_status_changed,
+)
 from notes_core.models import (
     AuthorKind,
     BookRecord,
@@ -52,6 +58,43 @@ class NotesService:
         if embedding_provider is None:
             embedding_provider = build_embedding_provider(self.settings_repo.get().embeddings)
         self.search_index = SearchIndex(db, embedding_provider=embedding_provider)
+        self.prune_archived_search_docs()
+
+    def prune_archived_search_docs(self) -> int:
+        """Remove any archived reminders/todos left in search_docs from earlier versions."""
+        removed = 0
+        rem_placeholders = ", ".join("?" for _ in ARCHIVED_REMINDER_STATUSES)
+        todo_placeholders = ", ".join("?" for _ in ARCHIVED_TODO_STATUSES)
+        with self.db.connection() as conn:
+            rem_ids = [
+                r["id"]
+                for r in conn.execute(
+                    f"""
+                    SELECT r.id FROM reminders r
+                    JOIN search_docs sd ON sd.entity_type = 'rem' AND sd.entity_id = r.id
+                    WHERE r.deleted_at IS NOT NULL OR r.status IN ({rem_placeholders})
+                    """,
+                    tuple(ARCHIVED_REMINDER_STATUSES),
+                ).fetchall()
+            ]
+            todo_ids = [
+                r["id"]
+                for r in conn.execute(
+                    f"""
+                    SELECT t.id FROM todos t
+                    JOIN search_docs sd ON sd.entity_type = 'todo' AND sd.entity_id = t.id
+                    WHERE t.deleted_at IS NOT NULL OR t.status IN ({todo_placeholders})
+                    """,
+                    tuple(ARCHIVED_TODO_STATUSES),
+                ).fetchall()
+            ]
+        for rid in rem_ids:
+            self.search_index.remove_document("rem", rid)
+            removed += 1
+        for tid in todo_ids:
+            self.search_index.remove_document("todo", tid)
+            removed += 1
+        return removed
 
     def get_settings(self) -> RuntimeSettings:
         return self.settings_repo.get()
@@ -575,6 +618,9 @@ class NotesService:
         )
 
     def _index_todo(self, todo: TodoRecord) -> None:
+        if is_archived_entity("todo", todo.status):
+            self.search_index.remove_document("todo", todo.id)
+            return
         self.search_index.upsert_document(
             entity_type="todo",
             entity_id=todo.id,
@@ -587,6 +633,9 @@ class NotesService:
         )
 
     def _index_reminder(self, rem: ReminderRecord) -> None:
+        if is_archived_entity("rem", rem.status):
+            self.search_index.remove_document("rem", rem.id)
+            return
         target_summary = " ".join(t.pointer for t in rem.targets)
         self.search_index.upsert_document(
             entity_type="rem",

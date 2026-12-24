@@ -82,10 +82,14 @@ def build_planner_prompt(shelves: list[str], time_ctx: str) -> str:
         "- `math`: arithmetic and numeric evaluation.\n"
         "- `search`: cross-domain lookup. ONLY use when the category of info requested is NOT "
         "clear or genuinely spans multiple domains. NEVER use search when the user clearly "
-        "asked about a single domain (library, calendar, todo, or reminder).\n\n"
+        "asked about a single domain—even with typos (e.g. 'reminders'/'mreniders' → reminder, "
+        "'todos'/'tasks' → todo, 'events'/'meetings' → calendar).\n\n"
         "Task rules:\n"
         "- Write self-contained imperative instructions with explicit local YYYY-MM-DD "
         "dates/times (no 'Z'), shelf slug, and exact pointer when known.\n"
+        "- When checking if a reminder exists for or is linked to an item (e.g. 'do I have a "
+        "reminder for that?'), include the item's pointer in the reminder instruction so the "
+        "sub-agent checks exact links.\n"
         "- Preserve relative durations for relative reminders (e.g., 'in 10 minutes').\n"
         "- Keep the plan minimal (prefer one task). Order dependencies first when a later step "
         "needs a pointer produced by an earlier step.\n"
@@ -127,11 +131,17 @@ def build_subagent_prompt(
             "- For relative reminders ('in 10 minutes', 'in 1 hour'), pass delay_minutes "
             "instead of trigger_at.\n"
             "- For wall-clock times, pass local ISO time WITHOUT 'Z' (or with offset).\n"
+            "- To check if a reminder is linked to an item, pass target=<pointer> to "
+            "list_reminders (never guess links from title similarity). Archived "
+            "(completed/dismissed) reminders are strictly hidden.\n"
             "- Pass targets with matching pointer(s) from the instruction or handoff pointers "
             "when the reminder clearly refers to those item(s); never invent pointers.\n"
         )
     elif domain == "todo":
-        extra = "- Use list_todos for lookups, create_todo/update_todo/complete_todo for changes.\n"
+        extra = (
+            "- Use list_todos for lookups, create_todo/update_todo/complete_todo for changes.\n"
+            "- Only open to-dos are visible (done/cancelled to-dos are archived).\n"
+        )
     elif domain == "search":
         extra = "- Use search_all for cross-category queries and get_item for full details.\n"
     elif domain == "math":

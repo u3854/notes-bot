@@ -407,7 +407,7 @@ final class AppState {
     func activeReminders(targeting pointer: String) -> [ReminderRecord] {
         let resolved = canonicalPointer(for: pointer)
         return reminders.filter { rem in
-            rem.status == "active"
+            (rem.status == "active" || rem.status == "triggered")
                 && rem.targets.contains(where: { canonicalPointer(for: $0.pointer) == resolved })
         }
     }

@@ -106,25 +106,42 @@ class ReminderRepository:
                 ).fetchall()
             return [self._get_reminder_by_id(conn, r["id"]) for r in rows]
 
+    def list_for_target(
+        self,
+        target_type: ReminderTargetType,
+        target_id: str,
+        *,
+        statuses: tuple[ReminderStatus, ...] | None = None,
+    ) -> list[ReminderRecord]:
+        """Return non-deleted reminders pointing to the given entity, optionally filtered."""
+        with self.db.connection() as conn:
+            clauses = [
+                "rt.target_type = ?",
+                "rt.target_id = ?",
+                "r.deleted_at IS NULL",
+            ]
+            params: list[str] = [target_type, target_id]
+            if statuses:
+                placeholders = ", ".join("?" for _ in statuses)
+                clauses.append(f"r.status IN ({placeholders})")
+                params.extend(statuses)
+            rows = conn.execute(
+                f"""
+                SELECT r.id
+                FROM reminders r
+                JOIN reminder_targets rt ON rt.reminder_id = r.id
+                WHERE {' AND '.join(clauses)}
+                ORDER BY r.trigger_at ASC
+                """,
+                params,
+            ).fetchall()
+            return [self._get_reminder_by_id(conn, r["id"]) for r in rows]
+
     def list_active_for_target(
         self, target_type: ReminderTargetType, target_id: str
     ) -> list[ReminderRecord]:
         """Return active, non-deleted reminders currently pointing to the given entity."""
-        with self.db.connection() as conn:
-            rows = conn.execute(
-                """
-                SELECT r.id
-                FROM reminders r
-                JOIN reminder_targets rt ON rt.reminder_id = r.id
-                WHERE rt.target_type = ?
-                  AND rt.target_id = ?
-                  AND r.status = 'active'
-                  AND r.deleted_at IS NULL
-                ORDER BY r.trigger_at ASC
-                """,
-                (target_type, target_id),
-            ).fetchall()
-            return [self._get_reminder_by_id(conn, r["id"]) for r in rows]
+        return self.list_for_target(target_type, target_id, statuses=("active",))
 
     def update_reminder(
         self,

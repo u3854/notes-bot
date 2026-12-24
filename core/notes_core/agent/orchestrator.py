@@ -541,13 +541,22 @@ def _format_local_time_for_llm(raw: str, tz_name: str | None) -> str:
 
 def _compact_item_for_llm(item: dict[str, Any], tz_name: str | None) -> dict[str, Any]:
     cleaned: dict[str, Any] = {}
+    is_reminder = str(item.get("pointer", "")).startswith("rem:")
     for k, v in item.items():
-        if k in _LLM_DROP_FIELDS or v is None or v == [] or v == "":
+        if k in _LLM_DROP_FIELDS:
+            continue
+        if v is None or v == "" or (v == [] and not (is_reminder and k == "targets")):
             continue
         if k in _LLM_TIME_FIELDS and isinstance(v, str):
             cleaned[k] = _format_local_time_for_llm(v, tz_name)
         else:
             cleaned[k] = v
+    if is_reminder and isinstance(item.get("targets"), list):
+        cleaned["targets"] = [
+            t.get("pointer")
+            for t in item["targets"]
+            if isinstance(t, dict) and t.get("pointer")
+        ]
     return cleaned
 
 
@@ -897,6 +906,7 @@ def _entity_dict_to_card(
             meta=meta,
         )
     if ptr.startswith("rem:"):
+        meta["status"] = data.get("status")
         meta["trigger_at"] = data.get("trigger_at")
         meta["targets"] = [
             t.get("pointer") for t in data.get("targets") or [] if isinstance(t, dict)

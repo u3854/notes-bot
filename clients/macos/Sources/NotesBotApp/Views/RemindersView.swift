@@ -5,6 +5,18 @@ struct RemindersView: View {
     @State private var showNewReminderSheet = false
     @State private var editingReminder: ReminderRecord?
     @State private var selectedReminderId: String?
+    @State private var filterMode = "active"
+
+    private var filteredReminders: [ReminderRecord] {
+        switch filterMode {
+        case "active":
+            return appState.reminders.filter { $0.status == "active" || $0.status == "triggered" }
+        case "archived":
+            return appState.reminders.filter { $0.status == "completed" || $0.status == "dismissed" }
+        default:
+            return appState.reminders
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -16,6 +28,13 @@ struct RemindersView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                Picker("Filter", selection: $filterMode) {
+                    Text("Active").tag("active")
+                    Text("Archived").tag("archived")
+                    Text("All").tag("all")
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 220)
                 Button { showNewReminderSheet = true } label: {
                     Label("Reminder", systemImage: "plus")
                 }
@@ -25,15 +44,19 @@ struct RemindersView: View {
 
             Divider()
 
-            if appState.reminders.isEmpty {
+            if filteredReminders.isEmpty {
                 ContentUnavailableView(
-                    "No Reminders",
+                    filterMode == "active" ? "No Active Reminders" : (filterMode == "archived" ? "No Archived Reminders" : "No Reminders"),
                     systemImage: "bell",
-                    description: Text("Reminders can point to 0 or more pages, books, events, or to-dos.")
+                    description: Text(
+                        filterMode == "active"
+                            ? "Completed and dismissed reminders are under Archived."
+                            : "Reminders can point to 0 or more pages, books, events, or to-dos."
+                    )
                 )
             } else {
                 List {
-                    ForEach(appState.reminders) { rem in
+                    ForEach(filteredReminders) { rem in
                         HStack(alignment: .top) {
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack(spacing: 6) {
@@ -146,6 +169,12 @@ struct RemindersView: View {
         guard let raw = appState.pendingSelectedPointer else { return }
         let target = appState.canonicalPointer(for: raw)
         if target.hasPrefix("rem:"), let rem = appState.liveReminder(for: target) {
+            let isArchived = rem.status == "completed" || rem.status == "dismissed"
+            if filterMode == "active" && isArchived {
+                filterMode = "archived"
+            } else if filterMode == "archived" && !isArchived {
+                filterMode = "active"
+            }
             selectedReminderId = rem.id
             appState.pendingSelectedPointer = nil
         }

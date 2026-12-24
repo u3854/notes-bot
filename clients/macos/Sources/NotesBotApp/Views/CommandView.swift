@@ -480,6 +480,37 @@ private struct OutputItemCard: View {
         return item.meta["targets"]?.stringArray ?? []
     }
 
+    private var nonActiveStatusBadge: (text: String, color: Color)? {
+        if item.kind == "reminder_card" {
+            let status: String?
+            if case .reminder(let r) = liveEditable {
+                status = r.status
+            } else {
+                status = item.meta["status"]?.stringValue
+            }
+            switch status {
+            case "triggered": return ("Triggered", .orange)
+            case "completed": return ("Completed", .green)
+            case "dismissed": return ("Dismissed", .gray)
+            default: return nil
+            }
+        }
+        if item.kind == "todo_card" {
+            let status: String?
+            if case .todo(let t) = liveEditable {
+                status = t.status
+            } else {
+                status = item.meta["status"]?.stringValue
+            }
+            switch status {
+            case "done": return ("Done", .green)
+            case "cancelled": return ("Cancelled", .gray)
+            default: return nil
+            }
+        }
+        return nil
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
@@ -487,6 +518,15 @@ private struct OutputItemCard: View {
                     .foregroundStyle(iconAndColor.1)
                 Text(displayTitle)
                     .font(.headline)
+                if let badge = nonActiveStatusBadge {
+                    Text(badge.text)
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(badge.color.opacity(0.18))
+                        .foregroundStyle(badge.color)
+                        .clipShape(Capsule())
+                }
                 Spacer()
                 if item.meta["already_existed"]?.boolValue == true {
                     Text("Existing")

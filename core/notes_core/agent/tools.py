@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta, tzinfo
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from notes_core.lifecycle import ACTIVE_REMINDER_STATUSES, is_archived_entity
 from notes_core.models import RecurrenceRule, format_iso_utc
 from notes_core.service import NotesService
 
@@ -114,13 +115,14 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     ),
     _fn(
         "list_reminders",
-        "List Reminders by status (default 'active'), optional local date (YYYY-MM-DD), or query.",
+        "List active/triggered Reminders (archived reminders are strictly excluded). "
+        "Pass target=<pointer> to check reminders actually linked to an item.",
         {
             "status": {
                 "type": "string",
-                "enum": ["active", "triggered", "dismissed", "completed", "all"],
-                "default": "active",
+                "enum": ["active", "triggered"],
             },
+            "target": {"type": "string"},
             "date": {"type": "string"},
             "query": {"type": "string"},
             "limit": {"type": "integer", "default": 10},
@@ -129,13 +131,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     ),
     _fn(
         "list_todos",
-        "List To-dos by status (default 'open'), optional shelf, or query.",
+        "List open To-dos (done/cancelled to-dos are archived and strictly excluded).",
         {
-            "status": {
-                "type": "string",
-                "enum": ["open", "done", "cancelled", "all"],
-                "default": "open",
-            },
             "shelf": {"type": "string"},
             "query": {"type": "string"},
             "limit": {"type": "integer", "default": 10},
@@ -406,17 +403,39 @@ class ToolDispatcher:
 
     def _tool_list_reminders(self, args: dict[str, Any]) -> list[dict[str, Any]]:
         tz_name = self.service.get_settings().default_timezone
-        raw_status = (args.get("status") or "active").strip().lower()
-        status_filter = None if raw_status == "all" else raw_status
+        raw_status = (args.get("status") or "").strip().lower()
+        allowed_statuses: tuple[str, ...] = (
+            (raw_status,) if raw_status in ACTIVE_REMINDER_STATUSES else ACTIVE_REMINDER_STATUSES
+        )
         date_arg = (args.get("date") or "").strip()
         after = normalize_tool_timestamp(date_arg, tz_name) if date_arg else None
         before = (
             normalize_tool_timestamp(date_arg, tz_name, end_of_day=True) if date_arg else None
         )
         limit = int(args.get("limit", 10))
+        target_arg = (args.get("target") or "").strip()
+        if target_arg:
+            resolved = self.service.resolve(target_arg)
+            if not resolved:
+                return []
+            rems = self.service.reminders.list_for_target(
+                resolved.entity_type,
+                resolved.entity_id,
+                statuses=allowed_statuses,  # type: ignore[arg-type]
+            )
+            if after:
+                rems = [r for r in rems if r.trigger_at >= after]
+            if before:
+                rems = [r for r in rems if r.trigger_at <= before]
+            return [r.model_dump() for r in rems[:limit]]
+
         query = (args.get("query") or "").strip()
         if not query:
-            rems = self.service.reminders.list_reminders(status=status_filter)
+            rems = [
+                r
+                for r in self.service.reminders.list_reminders()
+                if r.status in allowed_statuses
+            ]
             if after:
                 rems = [r for r in rems if r.trigger_at >= after]
             if before:
@@ -433,18 +452,16 @@ class ToolDispatcher:
         out: list[dict[str, Any]] = []
         for h in hits:
             rec = self.service.reminders.get_reminder(h.pointer)
-            if status_filter is None or rec.status == status_filter:
+            if rec.status in allowed_statuses:
                 out.append(rec.model_dump())
         return out
 
     def _tool_list_todos(self, args: dict[str, Any]) -> list[dict[str, Any]]:
-        raw_status = (args.get("status") or "open").strip().lower()
-        status_filter = None if raw_status == "all" else raw_status
         shelf = args.get("shelf")
         limit = int(args.get("limit", 10))
         query = (args.get("query") or "").strip()
         if not query:
-            todos = self.service.todos.list_todos(status=status_filter, shelf=shelf)
+            todos = self.service.todos.list_todos(status="open", shelf=shelf)
             return [t.model_dump() for t in todos[:limit]]
         hits = self.service.search(
             query,
@@ -456,7 +473,7 @@ class ToolDispatcher:
         out: list[dict[str, Any]] = []
         for h in hits:
             rec = self.service.todos.get_todo(h.pointer)
-            if status_filter is None or rec.status == status_filter:
+            if rec.status == "open":
                 out.append(rec.model_dump())
         return out
 
@@ -478,7 +495,13 @@ class ToolDispatcher:
             limit=int(args.get("limit", 10)),
             min_vector_score=AGENT_MIN_VECTOR_SCORE,
         )
-        return [self.service.get_entity_dict(h.pointer) for h in hits]
+        out: list[dict[str, Any]] = []
+        for h in hits:
+            data = self.service.get_entity_dict(h.pointer)
+            if is_archived_entity(h.entity_type, data.get("status")):
+                continue
+            out.append(data)
+        return out
 
     def _tool_search_items(self, args: dict[str, Any]) -> list[dict[str, Any]]:
         """Legacy internal helper kept for backwards compatibility in tests/callers."""
@@ -503,7 +526,11 @@ class ToolDispatcher:
         return [r.model_dump() for r in results]
 
     def _tool_get_item(self, args: dict[str, Any]) -> dict[str, Any]:
-        return self.service.get_entity_dict(args["pointer"])
+        resolved = self.service.resolve(args["pointer"])
+        data = self.service.get_entity_dict(args["pointer"])
+        if resolved and is_archived_entity(resolved.entity_type, data.get("status")):
+            raise ValueError("Item is archived and not accessible to the agent.")
+        return data
 
     def _tool_list_shelves(self, args: dict[str, Any]) -> list[dict[str, Any]]:
         return [s.model_dump() for s in self.service.library.list_shelves()]
