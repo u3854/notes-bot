@@ -656,7 +656,9 @@ class ToolDispatcher:
                 }
             }
         due_iso = (
-            normalize_tool_timestamp(args["due_at"], tz_name) if args.get("due_at") else None
+            normalize_tool_timestamp(args["due_at"], tz_name, end_of_day=True)
+            if args.get("due_at")
+            else None
         )
         todo = self.service.create_todo(
             title=args["title"],
@@ -670,7 +672,9 @@ class ToolDispatcher:
     def _tool_update_todo(self, args: dict[str, Any]) -> dict[str, Any]:
         tz_name = self.service.get_settings().default_timezone
         due_iso = (
-            normalize_tool_timestamp(args["due_at"], tz_name) if args.get("due_at") else None
+            normalize_tool_timestamp(args["due_at"], tz_name, end_of_day=True)
+            if args.get("due_at")
+            else None
         )
         todo = self.service.update_todo(
             args["pointer"],
