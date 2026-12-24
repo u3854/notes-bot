@@ -8,7 +8,10 @@ struct MenuBarPopoverView: View {
 
     @State private var quickInput = ""
     @State private var lastReply: AgentResponse?
+    @State private var lastReplyAt: Date?
     @FocusState private var isInputFocused: Bool
+
+    private let replyTTLSeconds: TimeInterval = 60
 
     private var triggeredCount: Int {
         appState.pendingPrompts.count
@@ -85,7 +88,14 @@ struct MenuBarPopoverView: View {
 
             // Clean human-readable reply summary with compact mini cards
             if let reply = lastReply {
-                TrayReplySummary(reply: reply, onOpenMain: onOpenMain)
+                TrayReplySummary(
+                    reply: reply,
+                    onOpenMain: onOpenMain,
+                    onDismiss: {
+                        lastReply = nil
+                        lastReplyAt = nil
+                    }
+                )
             }
 
             Divider()
@@ -158,6 +168,10 @@ struct MenuBarPopoverView: View {
         .frame(width: 364)
         .onAppear {
             isInputFocused = true
+            if let at = lastReplyAt, Date().timeIntervalSince(at) > replyTTLSeconds {
+                lastReply = nil
+                lastReplyAt = nil
+            }
             Task {
                 await appState.refreshHealthOnly()
                 await appState.refreshDataOnly()
@@ -172,6 +186,7 @@ struct MenuBarPopoverView: View {
         Task {
             await appState.submitCommand(msg)
             lastReply = appState.commandHistory.first?.response
+            lastReplyAt = lastReply == nil ? nil : Date()
         }
     }
 }
@@ -179,6 +194,7 @@ struct MenuBarPopoverView: View {
 private struct TrayReplySummary: View {
     let reply: AgentResponse
     let onOpenMain: () -> Void
+    let onDismiss: () -> Void
 
     private var cleanStatus: String {
         let raw = reply.response.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -190,12 +206,22 @@ private struct TrayReplySummary: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if !cleanStatus.isEmpty {
-                Text(cleanStatus)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
+            HStack(spacing: 6) {
+                if !cleanStatus.isEmpty {
+                    Text(cleanStatus)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+                Spacer(minLength: 4)
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .help("Dismiss reply")
             }
             if !reply.output.isEmpty {
                 ScrollView {
@@ -317,6 +343,37 @@ private struct TrayMiniCard: View {
         return nil
     }
 
+    private var nonActiveStatusBadge: (text: String, color: Color)? {
+        if item.kind == "reminder_card" {
+            let status: String?
+            if case .reminder(let r) = liveEditable {
+                status = r.status
+            } else {
+                status = item.meta["status"]?.stringValue
+            }
+            switch status {
+            case "triggered": return ("Triggered", .orange)
+            case "completed": return ("Completed", .green)
+            case "dismissed": return ("Dismissed", .gray)
+            default: return nil
+            }
+        }
+        if item.kind == "todo_card" {
+            let status: String?
+            if case .todo(let t) = liveEditable {
+                status = t.status
+            } else {
+                status = item.meta["status"]?.stringValue
+            }
+            switch status {
+            case "done": return ("Done", .green)
+            case "cancelled": return ("Cancelled", .gray)
+            default: return nil
+            }
+        }
+        return nil
+    }
+
     var body: some View {
         let (icon, color) = iconAndColor
         VStack(alignment: .leading, spacing: 4) {
@@ -327,6 +384,15 @@ private struct TrayMiniCard: View {
                 Text(displayTitle)
                     .font(.callout.weight(.semibold))
                     .lineLimit(1)
+                if let badge = nonActiveStatusBadge {
+                    Text(badge.text)
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(badge.color.opacity(0.18))
+                        .foregroundStyle(badge.color)
+                        .clipShape(Capsule())
+                }
                 Spacer(minLength: 4)
                 if item.meta["already_existed"]?.boolValue == true {
                     Text("Existing")
