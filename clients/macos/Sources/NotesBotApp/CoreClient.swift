@@ -587,11 +587,18 @@ final class CoreClient: Sendable {
 
                     var currentEvent = "message"
                     var dataLines: [String] = []
+                    var lineBuffer: [UInt8] = []
 
-                    for try await line in bytes.lines {
-                        if Task.isCancelled { break }
+                    // URLSession.AsyncBytes.lines skips blank lines, which breaks SSE event framing.
+                    // Parse raw UTF-8 lines directly so empty separator lines flush events.
+                    func processLine(_ rawBytes: [UInt8]) {
+                        var slice = rawBytes[...]
+                        if slice.last == 0x0D { // strip trailing '\r' for CRLF streams
+                            slice = slice.dropLast()
+                        }
+                        let line = String(decoding: slice, as: UTF8.self)
                         if line.hasPrefix(":") {
-                            continue
+                            return
                         } else if line.hasPrefix("event:") {
                             currentEvent = line.dropFirst(6).trimmingCharacters(in: .whitespaces)
                         } else if line.hasPrefix("data:") {
@@ -605,6 +612,25 @@ final class CoreClient: Sendable {
                             currentEvent = "message"
                             dataLines.removeAll()
                         }
+                    }
+
+                    for try await byte in bytes {
+                        if Task.isCancelled { break }
+                        if byte == 0x0A { // '\n'
+                            processLine(lineBuffer)
+                            lineBuffer.removeAll(keepingCapacity: true)
+                        } else {
+                            lineBuffer.append(byte)
+                        }
+                    }
+                    if !lineBuffer.isEmpty {
+                        processLine(lineBuffer)
+                        lineBuffer.removeAll()
+                    }
+                    if !dataLines.isEmpty {
+                        continuation.yield(
+                            SSEEvent(event: currentEvent, data: dataLines.joined(separator: "\n"))
+                        )
                     }
                     continuation.finish()
                 } catch {
