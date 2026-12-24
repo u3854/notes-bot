@@ -102,10 +102,12 @@ def build_planner_prompt(shelves: list[str], time_ctx: str) -> str:
         "- Set `intent: \"lookup\"` on pure read/list/check tasks so cards render directly "
         "without redundant prose replies. Use date ranges (e.g. today through tomorrow) inside "
         "one task rather than splitting into separate per-day tasks.\n"
-        "- When creating a reminder that refers to an existing item (to-do, event, page, or "
-        "book), include its known pointer from context in the reminder instruction—or schedule "
-        "a lookup subtask first (`todo`, `calendar`, `library`, or `search`) if not in "
-        "context—so the reminder links to it. Never invent pointers.\n"
+        "- When creating a reminder that specifically refers to an existing to-do, event, page, "
+        "or book, include its known pointer from context—or schedule a lookup subtask first "
+        "(`todo`, `calendar`, `library`, or `search`) if not in context. For generic reminders "
+        "that don't refer to an existing item, do NOT attach any pointer (never attach a "
+        "`shelf:` pointer unless the user explicitly asks to link that shelf). Never invent "
+        "pointers.\n"
         "- Do not invent unrequested actions or modify shelves.\n"
         "- Output valid JSON matching the schema."
     )
@@ -144,8 +146,9 @@ def build_subagent_prompt(
             "- To check if a reminder is linked to an item, pass target=<pointer> to "
             "list_reminders (never guess links from title similarity). Archived "
             "(completed/dismissed) reminders are strictly hidden.\n"
-            "- Pass targets with matching pointer(s) from the instruction or handoff pointers "
-            "when the reminder clearly refers to those item(s); never invent pointers.\n"
+            "- Pass targets with matching pointer(s) ONLY when the reminder specifically refers "
+            "to an existing to-do, event, page, or book (never link a `shelf:` pointer unless "
+            "the user explicitly asked to target that shelf, and never invent pointers).\n"
         )
     elif domain == "todo":
         extra = (

@@ -145,6 +145,7 @@ final class AppState {
             )
             health = h
             settings = s
+            let previousPromptIDs = Set(pendingPrompts.map(\.id))
             shelves = sh
             books = b
             pages = p
@@ -152,6 +153,9 @@ final class AppState {
             todos = t
             reminders = r
             pendingPrompts = pr
+            for prompt in pr where !previousPromptIDs.contains(prompt.id) {
+                NotificationManager.shared.postPromptNotification(for: prompt)
+            }
             isConnected = true
             errorMessage = nil
         } catch {
@@ -173,6 +177,7 @@ final class AppState {
             let (sh, b, p, e, t, r, pr) = try await (
                 shelvesTask, booksTask, pagesTask, eventsTask, todosTask, remindersTask, promptsTask
             )
+            let previousPromptIDs = Set(pendingPrompts.map(\.id))
             shelves = sh
             books = b
             pages = p
@@ -180,6 +185,9 @@ final class AppState {
             todos = t
             reminders = r
             pendingPrompts = pr
+            for prompt in pr where !previousPromptIDs.contains(prompt.id) {
+                NotificationManager.shared.postPromptNotification(for: prompt)
+            }
             isConnected = true
         } catch {
             errorMessage = error.localizedDescription
@@ -234,6 +242,7 @@ final class AppState {
         switch event.event {
         case "connected":
             isConnected = true
+            Task { await refreshDataOnly() }
         case "prompt_created":
             if let data = event.data.data(using: .utf8),
                let prompt = try? JSONDecoder().decode(PendingPromptRecord.self, from: data) {
