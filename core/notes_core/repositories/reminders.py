@@ -106,6 +106,26 @@ class ReminderRepository:
                 ).fetchall()
             return [self._get_reminder_by_id(conn, r["id"]) for r in rows]
 
+    def list_active_for_target(
+        self, target_type: ReminderTargetType, target_id: str
+    ) -> list[ReminderRecord]:
+        """Return active, non-deleted reminders currently pointing to the given entity."""
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT r.id
+                FROM reminders r
+                JOIN reminder_targets rt ON rt.reminder_id = r.id
+                WHERE rt.target_type = ?
+                  AND rt.target_id = ?
+                  AND r.status = 'active'
+                  AND r.deleted_at IS NULL
+                ORDER BY r.trigger_at ASC
+                """,
+                (target_type, target_id),
+            ).fetchall()
+            return [self._get_reminder_by_id(conn, r["id"]) for r in rows]
+
     def update_reminder(
         self,
         pointer_or_id: str,

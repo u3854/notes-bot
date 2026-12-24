@@ -371,6 +371,63 @@ final class AppState {
         return reminders.first(where: { $0.pointer == resolved })
     }
 
+    func liveBook(for pointer: String) -> BookRecord? {
+        let resolved = canonicalPointer(for: pointer)
+        return books.first(where: { $0.pointer == resolved })
+    }
+
+    func liveShelf(for pointer: String) -> ShelfRecord? {
+        let resolved = canonicalPointer(for: pointer)
+        return shelves.first(where: { $0.pointer == resolved })
+    }
+
+    func targetDisplayLabel(for pointer: String) -> String {
+        let resolved = canonicalPointer(for: pointer)
+        if resolved.hasPrefix("todo:"), let todo = liveTodo(for: resolved) {
+            return todo.title
+        }
+        if resolved.hasPrefix("event:"), let ev = liveEvent(for: resolved) {
+            return ev.title
+        }
+        if resolved.hasPrefix("page:"), let page = livePage(for: resolved) {
+            return page.title
+        }
+        if resolved.hasPrefix("book:"), let book = liveBook(for: resolved) {
+            return book.title
+        }
+        if resolved.hasPrefix("shelf:"), let shelf = liveShelf(for: resolved) {
+            return shelf.name
+        }
+        if resolved.hasPrefix("rem:"), let rem = liveReminder(for: resolved) {
+            return rem.message
+        }
+        return resolved
+    }
+
+    func activeReminders(targeting pointer: String) -> [ReminderRecord] {
+        let resolved = canonicalPointer(for: pointer)
+        return reminders.filter { rem in
+            rem.status == "active"
+                && rem.targets.contains(where: { canonicalPointer(for: $0.pointer) == resolved })
+        }
+    }
+
+    func unlinkReminderTarget(reminderPointer: String, targetPointer: String) async {
+        guard let rem = liveReminder(for: reminderPointer) else { return }
+        let targetCanonical = canonicalPointer(for: targetPointer)
+        let remaining = rem.targets
+            .map(\.pointer)
+            .filter { canonicalPointer(for: $0) != targetCanonical }
+        errorMessage = nil
+        do {
+            _ = try await client.updateReminder(pointer: rem.pointer, targets: remaining)
+            statusBanner = "Unlinked."
+            await refreshDataOnly()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
     func jump(toPointer pointer: String) {
         let target = canonicalPointer(for: pointer)
         pendingSelectedPointer = target

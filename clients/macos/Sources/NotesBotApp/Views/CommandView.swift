@@ -472,6 +472,14 @@ private struct OutputItemCard: View {
         return nil
     }
 
+    private var reminderTargetPointers: [String] {
+        guard item.kind == "reminder_card" else { return [] }
+        if case .reminder(let r) = liveEditable {
+            return r.targets.map(\.pointer)
+        }
+        return item.meta["targets"]?.stringArray ?? []
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
@@ -514,6 +522,23 @@ private struct OutputItemCard: View {
                 Label(subtitle, systemImage: "clock")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+            }
+
+            if !reminderTargetPointers.isEmpty {
+                let unlinkHandler: ((String) -> Void)? = {
+                    if case .reminder(let r) = liveEditable {
+                        return { targetPtr in
+                            Task {
+                                await appState.unlinkReminderTarget(
+                                    reminderPointer: r.pointer,
+                                    targetPointer: targetPtr
+                                )
+                            }
+                        }
+                    }
+                    return nil
+                }()
+                TargetChipsView(pointers: reminderTargetPointers, onUnlink: unlinkHandler)
             }
 
             if let ptr = displayPointer {

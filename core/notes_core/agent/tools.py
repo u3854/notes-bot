@@ -286,7 +286,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     _fn(
         "create_reminder",
         "Create standalone Reminder. Use delay_minutes for relative times; "
-        "local ISO without 'Z' for clock times. Omit targets unless asked.",
+        "local ISO without 'Z' for clock times. Pass targets with matching item pointer(s) "
+        "when the reminder clearly refers to existing item(s); never invent pointers.",
         {
             "message": {"type": "string"},
             "delay_minutes": {"type": "integer", "minimum": 1},

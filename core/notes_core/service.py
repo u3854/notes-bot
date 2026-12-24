@@ -6,6 +6,7 @@ from typing import Any, Literal
 
 from notes_core.config import RuntimeSettings
 from notes_core.db import Database
+from notes_core.lifecycle import on_todo_deleted, on_todo_status_changed
 from notes_core.models import (
     AuthorKind,
     BookRecord,
@@ -333,6 +334,7 @@ class NotesService:
         shelf: str | None = None,
         tags: list[str] | None = None,
     ) -> TodoRecord:
+        previous = self.todos.get_todo(pointer_or_id)
         todo = self.todos.update_todo(
             pointer_or_id,
             title=title,
@@ -344,10 +346,12 @@ class NotesService:
             tags=tags,
         )
         self._index_todo(todo)
+        on_todo_status_changed(self, todo, previous_status=previous.status)
         return todo
 
     def delete_todo(self, pointer_or_id: str) -> None:
         todo = self.todos.get_todo(pointer_or_id)
+        on_todo_deleted(self, todo)
         self.todos.delete_todo(todo.id)
         self.search_index.remove_document("todo", todo.id)
 

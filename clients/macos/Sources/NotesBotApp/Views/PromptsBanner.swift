@@ -104,10 +104,7 @@ private struct PromptCard: View {
                 .lineLimit(3)
 
             if !prompt.targetPointers.isEmpty {
-                Text(prompt.targetPointers.joined(separator: ", "))
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                TargetChipsView(pointers: prompt.targetPointers)
             }
             if !prompt.affectedBooks.isEmpty || !prompt.affectedReminders.isEmpty {
                 let parts = [

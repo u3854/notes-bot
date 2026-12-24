@@ -4,6 +4,7 @@ struct RemindersView: View {
     @Environment(AppState.self) private var appState
     @State private var showNewReminderSheet = false
     @State private var editingReminder: ReminderRecord?
+    @State private var selectedReminderId: String?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -58,9 +59,17 @@ struct RemindersView: View {
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                 if !rem.targets.isEmpty {
-                                    Text("Targets: \(rem.targets.map(\.pointer).joined(separator: ", "))")
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(.secondary)
+                                    TargetChipsView(
+                                        pointers: rem.targets.map(\.pointer),
+                                        onUnlink: { targetPtr in
+                                            Task {
+                                                await appState.unlinkReminderTarget(
+                                                    reminderPointer: rem.pointer,
+                                                    targetPointer: targetPtr
+                                                )
+                                            }
+                                        }
+                                    )
                                 }
                                 Text(rem.pointer)
                                     .font(.caption2.monospaced())
@@ -105,6 +114,15 @@ struct RemindersView: View {
                             .buttonStyle(.borderless)
                         }
                         .padding(.vertical, 4)
+                        .padding(.horizontal, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(selectedReminderId == rem.id ? Color.accentColor.opacity(0.12) : .clear)
+                        )
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            selectedReminderId = rem.id
+                        }
                         .contextMenu {
                             Button("Edit Reminder…") {
                                 editingReminder = rem
@@ -119,6 +137,17 @@ struct RemindersView: View {
         }
         .sheet(item: $editingReminder) { rem in
             EditReminderSheet(reminder: rem)
+        }
+        .onAppear { applyPendingSelection() }
+        .onChange(of: appState.pendingSelectedPointer) { _, _ in applyPendingSelection() }
+    }
+
+    private func applyPendingSelection() {
+        guard let raw = appState.pendingSelectedPointer else { return }
+        let target = appState.canonicalPointer(for: raw)
+        if target.hasPrefix("rem:"), let rem = appState.liveReminder(for: target) {
+            selectedReminderId = rem.id
+            appState.pendingSelectedPointer = nil
         }
     }
 

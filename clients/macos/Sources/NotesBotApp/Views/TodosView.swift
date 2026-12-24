@@ -6,6 +6,7 @@ struct TodosView: View {
     @State private var quickTitle = ""
     @State private var quickShelf = ""
     @State private var editingTodo: TodoRecord?
+    @State private var selectedTodoId: String?
 
     private var filteredTodos: [TodoRecord] {
         if filterStatus == "all" { return appState.todos }
@@ -99,6 +100,29 @@ struct TodosView: View {
                                             .font(.caption2)
                                             .foregroundStyle(.orange)
                                     }
+                                    let linkedReminders = appState.activeReminders(targeting: todo.pointer)
+                                    if let firstRem = linkedReminders.first {
+                                        Button {
+                                            appState.jump(toPointer: firstRem.pointer)
+                                        } label: {
+                                            HStack(spacing: 3) {
+                                                Image(systemName: "bell.fill")
+                                                Text(
+                                                    linkedReminders.count == 1
+                                                        ? DateFormatters.formatDisplay(firstRem.triggerAt)
+                                                        : "\(linkedReminders.count) reminders"
+                                                )
+                                            }
+                                            .font(.caption2)
+                                            .foregroundStyle(.orange)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help(
+                                            linkedReminders
+                                                .map { "\($0.message) (\(DateFormatters.formatDisplay($0.triggerAt)))" }
+                                                .joined(separator: "\n")
+                                        )
+                                    }
                                 }
                             }
                             Spacer()
@@ -124,6 +148,15 @@ struct TodosView: View {
                             .buttonStyle(.borderless)
                         }
                         .padding(.vertical, 4)
+                        .padding(.horizontal, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(selectedTodoId == todo.id ? Color.accentColor.opacity(0.12) : .clear)
+                        )
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            selectedTodoId = todo.id
+                        }
                         .contextMenu {
                             Button("Edit To-do…") {
                                 editingTodo = todo
@@ -135,6 +168,20 @@ struct TodosView: View {
         }
         .sheet(item: $editingTodo) { todo in
             EditTodoSheet(todo: todo)
+        }
+        .onAppear { applyPendingSelection() }
+        .onChange(of: appState.pendingSelectedPointer) { _, _ in applyPendingSelection() }
+    }
+
+    private func applyPendingSelection() {
+        guard let raw = appState.pendingSelectedPointer else { return }
+        let target = appState.canonicalPointer(for: raw)
+        if target.hasPrefix("todo:"), let todo = appState.liveTodo(for: target) {
+            if filterStatus != "all" && filterStatus != todo.status {
+                filterStatus = todo.status
+            }
+            selectedTodoId = todo.id
+            appState.pendingSelectedPointer = nil
         }
     }
 
