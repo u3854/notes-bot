@@ -116,7 +116,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     _fn(
         "list_reminders",
         "List active/triggered Reminders (archived reminders are strictly excluded). "
-        "Pass target=<pointer> to check reminders actually linked to an item.",
+        "Pass target=<pointer> to check reminders actually linked to an item, or "
+        "start_date/end_date (or single date) in local YYYY-MM-DD.",
         {
             "status": {
                 "type": "string",
@@ -124,6 +125,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             },
             "target": {"type": "string"},
             "date": {"type": "string"},
+            "start_date": {"type": "string"},
+            "end_date": {"type": "string"},
             "query": {"type": "string"},
             "limit": {"type": "integer", "default": 10},
         },
@@ -131,9 +134,12 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     ),
     _fn(
         "list_todos",
-        "List open To-dos (done/cancelled to-dos are archived and strictly excluded).",
+        "List open To-dos (done/cancelled to-dos are archived and strictly excluded). "
+        "Optionally filter by local YYYY-MM-DD due_start/due_end range, shelf, or query.",
         {
             "shelf": {"type": "string"},
+            "due_start": {"type": "string"},
+            "due_end": {"type": "string"},
             "query": {"type": "string"},
             "limit": {"type": "integer", "default": 10},
         },
@@ -408,9 +414,11 @@ class ToolDispatcher:
             (raw_status,) if raw_status in ACTIVE_REMINDER_STATUSES else ACTIVE_REMINDER_STATUSES
         )
         date_arg = (args.get("date") or "").strip()
-        after = normalize_tool_timestamp(date_arg, tz_name) if date_arg else None
+        start_arg = (args.get("start_date") or date_arg).strip()
+        end_arg = (args.get("end_date") or date_arg).strip()
+        after = normalize_tool_timestamp(start_arg, tz_name) if start_arg else None
         before = (
-            normalize_tool_timestamp(date_arg, tz_name, end_of_day=True) if date_arg else None
+            normalize_tool_timestamp(end_arg, tz_name, end_of_day=True) if end_arg else None
         )
         limit = int(args.get("limit", 10))
         target_arg = (args.get("target") or "").strip()
@@ -457,23 +465,51 @@ class ToolDispatcher:
         return out
 
     def _tool_list_todos(self, args: dict[str, Any]) -> list[dict[str, Any]]:
+        tz_name = self.service.get_settings().default_timezone
         shelf = args.get("shelf")
+        due_start_arg = (args.get("due_start") or "").strip()
+        due_end_arg = (args.get("due_end") or "").strip()
+        after = normalize_tool_timestamp(due_start_arg, tz_name) if due_start_arg else None
+        before = (
+            normalize_tool_timestamp(due_end_arg, tz_name, end_of_day=True)
+            if due_end_arg
+            else None
+        )
+        has_date_filter = bool(after or before)
         limit = int(args.get("limit", 10))
         query = (args.get("query") or "").strip()
+
+        def _matches_due(due_at: str | None) -> bool:
+            if not has_date_filter:
+                return True
+            if not due_at:
+                return False
+            if after and due_at < after:
+                return False
+            if before and due_at > before:
+                return False
+            return True
+
         if not query:
-            todos = self.service.todos.list_todos(status="open", shelf=shelf)
+            todos = [
+                t
+                for t in self.service.todos.list_todos(status="open", shelf=shelf)
+                if _matches_due(t.due_at)
+            ]
             return [t.model_dump() for t in todos[:limit]]
         hits = self.service.search(
             query,
             entity_types=["todo"],
             shelf=shelf,
+            after=after,
+            before=before,
             limit=limit,
             min_vector_score=AGENT_MIN_VECTOR_SCORE,
         )
         out: list[dict[str, Any]] = []
         for h in hits:
             rec = self.service.todos.get_todo(h.pointer)
-            if rec.status == "open":
+            if rec.status == "open" and _matches_due(rec.due_at):
                 out.append(rec.model_dump())
         return out
 

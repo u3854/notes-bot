@@ -289,8 +289,29 @@ private struct TurnResultCard: View {
             }
 
             if !entry.response.output.isEmpty {
-                ForEach(entry.response.output) { item in
-                    OutputItemCard(item: item)
+                let sections = groupedOutputSections(entry.response.output)
+                if sections.count > 1 {
+                    VStack(alignment: .leading, spacing: 12) {
+                        ForEach(sections) { section in
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 5) {
+                                    Image(systemName: section.icon)
+                                        .font(.caption2)
+                                        .foregroundStyle(section.color)
+                                    Text("\(section.title) · \(section.items.count)")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                }
+                                ForEach(section.items) { item in
+                                    OutputItemCard(item: item)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    ForEach(entry.response.output) { item in
+                        OutputItemCard(item: item)
+                    }
                 }
             }
         }
@@ -298,6 +319,44 @@ private struct TurnResultCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.secondary.opacity(0.05))
         .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    private struct OutputSection: Identifiable {
+        let id: String
+        let title: String
+        let icon: String
+        let color: Color
+        let items: [OutputItem]
+    }
+
+    private func groupedOutputSections(_ items: [OutputItem]) -> [OutputSection] {
+        let specs: [(key: String, title: String, icon: String, color: Color, match: (String) -> Bool)] = [
+            ("calendar", "Calendar", "calendar", .teal, { $0 == "event_card" }),
+            ("todo", "To-dos", "checkmark.square", .green, { $0 == "todo_card" }),
+            ("reminder", "Reminders", "bell", .orange, { $0 == "reminder_card" }),
+            ("library", "Library", "books.vertical", .blue, {
+                $0 == "page_card" || $0 == "book_card" || $0 == "entity_list"
+            }),
+            ("results", "Results", "sparkles", .purple, {
+                $0 == "calculation_result" || $0 == "command_snippet"
+            })
+        ]
+        var sections: [OutputSection] = []
+        for spec in specs {
+            let matched = items.filter { spec.match($0.kind) }
+            if !matched.isEmpty {
+                sections.append(
+                    OutputSection(
+                        id: spec.key,
+                        title: spec.title,
+                        icon: spec.icon,
+                        color: spec.color,
+                        items: matched
+                    )
+                )
+            }
+        }
+        return sections
     }
 
     private func agentColor(_ agentId: String) -> Color {

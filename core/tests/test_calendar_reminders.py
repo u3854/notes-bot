@@ -246,3 +246,152 @@ def test_strict_archived_boundary_and_exact_target_lookup(tmp_path):
     )
 
     db.close()
+
+
+def test_date_range_filters_and_mechanical_lookup_summaries(tmp_path):
+    import asyncio
+    import json
+
+    from notes_core.agent.orchestrator import AgentOrchestrator
+    from notes_core.agent.providers import LLMCompletion, LLMProvider, ToolCall
+    from notes_core.agent.tools import ToolDispatcher
+
+    class _MockProvider(LLMProvider):
+        def __init__(self, responses):
+            self._responses = list(responses)
+            self.calls = 0
+
+        async def complete(self, messages, *, tools=None, json_schema=None):
+            self.calls += 1
+            return self._responses.pop(0)
+
+        async def health_check(self):
+            return {"ok": True}
+
+    db = Database(tmp_path / "lookup.db")
+    svc = NotesService(db, embedding_provider=NullEmbeddingProvider())
+    svc.patch_settings({"default_timezone": "UTC"})
+    disp = ToolDispatcher(svc)
+
+    svc.create_shelf("Work")
+    ev_today = svc.create_event("MLP class", start_at="2026-12-24T14:15:00Z")
+    todo_overdue = svc.create_todo("Overdue task", shelf="work", due_at="2026-12-22T12:00:00Z")
+    todo_later = svc.create_todo("Assignment", shelf="work", due_at="2026-12-26T23:00:00Z")
+    svc.create_todo("Undated task", shelf="work")
+    rem_today = svc.create_reminder("Before MLP", trigger_at="2026-12-24T14:00:00Z")
+    rem_tomorrow = svc.create_reminder("Tomorrow check", trigger_at="2026-12-25T10:00:00Z")
+    svc.create_reminder("Next week check", trigger_at="2026-12-30T10:00:00Z")
+
+    # list_todos due_start/due_end excludes undated & out-of-range
+    r_todos = disp.dispatch(
+        "list_todos", {"due_start": "2026-12-24", "due_end": "2026-12-25"}
+    )
+    assert r_todos["result"] == []
+
+    # list_todos due_end alone includes overdue open to-dos
+    r_overdue = disp.dispatch("list_todos", {"due_end": "2026-12-25"})
+    assert [t["pointer"] for t in r_overdue["result"]] == [todo_overdue.pointer]
+    assert all(t["pointer"] != todo_later.pointer for t in r_overdue["result"])
+
+    # list_reminders start_date/end_date covers multiple days in one call
+    r_rems = disp.dispatch(
+        "list_reminders", {"start_date": "2026-12-24", "end_date": "2026-12-25"}
+    )
+    assert [r["pointer"] for r in r_rems["result"]] == [rem_today.pointer, rem_tomorrow.pointer]
+
+    # Multi-domain intent='lookup' skips all 3 post-tool reply LLM calls (4 calls total)
+    mock = _MockProvider(
+        [
+            LLMCompletion(
+                content=json.dumps(
+                    {
+                        "mode": "delegate",
+                        "tasks": [
+                            {
+                                "domain": "calendar",
+                                "instruction": "List events 2026-12-24 to 2026-12-25.",
+                                "intent": "lookup",
+                            },
+                            {
+                                "domain": "todo",
+                                "instruction": "List to-dos due 2026-12-24 to 2026-12-25.",
+                                "intent": "lookup",
+                            },
+                            {
+                                "domain": "reminder",
+                                "instruction": "List reminders 2026-12-24 to 2026-12-25.",
+                                "intent": "lookup",
+                            },
+                        ],
+                        "reply": None,
+                    }
+                )
+            ),
+            LLMCompletion(
+                tool_calls=[
+                    ToolCall(
+                        id="c1",
+                        name="list_events",
+                        arguments={"start_date": "2026-12-24", "end_date": "2026-12-25"},
+                    )
+                ]
+            ),
+            LLMCompletion(
+                tool_calls=[
+                    ToolCall(
+                        id="t1",
+                        name="list_todos",
+                        arguments={"due_start": "2026-12-24", "due_end": "2026-12-25"},
+                    )
+                ]
+            ),
+            LLMCompletion(
+                tool_calls=[
+                    ToolCall(
+                        id="r1",
+                        name="list_reminders",
+                        arguments={"start_date": "2026-12-24", "end_date": "2026-12-25"},
+                    )
+                ]
+            ),
+        ]
+    )
+    resp = asyncio.run(
+        AgentOrchestrator(svc, provider=mock).run_turn("anything coming up today or tomorrow?")
+    )
+    assert mock.calls == 4
+    assert resp.response == "Calendar: 1 · To-dos: none · Reminders: 2"
+    assert {item.pointer for item in resp.output} == {
+        ev_today.pointer,
+        rem_today.pointer,
+        rem_tomorrow.pointer,
+    }
+
+    # Single-domain intent='lookup' emits concise count in 2 calls
+    mock_single = _MockProvider(
+        [
+            LLMCompletion(
+                content=json.dumps(
+                    {
+                        "mode": "delegate",
+                        "tasks": [
+                            {
+                                "domain": "reminder",
+                                "instruction": "List active reminders.",
+                                "intent": "lookup",
+                            }
+                        ],
+                        "reply": None,
+                    }
+                )
+            ),
+            LLMCompletion(tool_calls=[ToolCall(id="r2", name="list_reminders", arguments={})]),
+        ]
+    )
+    resp_single = asyncio.run(
+        AgentOrchestrator(svc, provider=mock_single).run_turn("list reminders")
+    )
+    assert mock_single.calls == 2
+    assert resp_single.response == "3 reminders."
+
+    db.close()

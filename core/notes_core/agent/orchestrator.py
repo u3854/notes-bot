@@ -223,6 +223,8 @@ class AgentOrchestrator:
         # Step 2: Run domain sub-agents sequentially with pointer handoff; no final summarizer.
         all_tool_results: list[dict[str, Any]] = []
         sub_replies: list[str] = []
+        lookup_counts: list[tuple[str, int]] = []
+        all_mechanical_lookups = True
         handoff_pointers: list[str] = []
         combined_output: list[OutputItem] = []
         final_prompt: AgentPrompt | None = None
@@ -270,10 +272,31 @@ class AgentOrchestrator:
                             if p not in handoff_pointers:
                                 handoff_pointers.append(p)
 
-            if sub_reply:
-                sub_replies.append(sub_reply)
+            is_pure_lookup_stop = (
+                task.intent == "lookup"
+                and bool(sub_results)
+                and all(
+                    e.get("tool") in _LOOKUP_TOOLS and (e.get("output") or {}).get("ok")
+                    for e in sub_results
+                )
+            )
+            if is_pure_lookup_stop:
+                count = _count_lookup_results(sub_results)
+                lookup_counts.append((task.domain, count))
+                sub_replies.append(_format_single_lookup_summary(task.domain, count))
+            else:
+                all_mechanical_lookups = False
+                if sub_reply:
+                    sub_replies.append(sub_reply)
 
-        combined_reply = " ".join(sub_replies).strip()
+        if all_mechanical_lookups and len(lookup_counts) > 1:
+            combined_reply = " · ".join(
+                _format_compact_domain_count(domain, count) for domain, count in lookup_counts
+            )
+        elif len(sub_replies) > 1:
+            combined_reply = "\n".join(sub_replies).strip()
+        else:
+            combined_reply = (sub_replies[0] if sub_replies else "").strip()
         if not combined_reply:
             combined_reply = _summarize_tool_results(all_tool_results)
 
@@ -409,13 +432,28 @@ class AgentOrchestrator:
                         ),
                     }
                 )
-                if tc.name not in TERMINAL_TOOLS or not (
+                is_terminal = tc.name in TERMINAL_TOOLS or (
+                    task.intent == "lookup" and tc.name in _LOOKUP_TOOLS
+                )
+                if not is_terminal or not (
                     tool_result.get("ok") or tool_result.get("conflict")
                 ):
                     all_terminal_ok = False
 
             if all_terminal_ok:
                 break
+
+        if (
+            final_content is None
+            and task.intent == "lookup"
+            and sub_tool_results
+            and all(
+                e.get("tool") in _LOOKUP_TOOLS and (e.get("output") or {}).get("ok")
+                for e in sub_tool_results
+            )
+        ):
+            count = _count_lookup_results(sub_tool_results)
+            return _format_single_lookup_summary(task.domain, count), sub_tool_results, sub_trace
 
         reply = _parse_agent_response(final_content or "", sub_tool_results).response.strip()
         return reply, sub_tool_results, sub_trace
@@ -474,6 +512,51 @@ def _extract_json_object(raw_text: str) -> str | None:
     if start != -1 and end > start:
         return raw_text[start : end + 1]
     return None
+
+
+_DOMAIN_LABELS: dict[str, tuple[str, str, str]] = {
+    "calendar": ("Calendar", "event", "events"),
+    "todo": ("To-dos", "to-do", "to-dos"),
+    "reminder": ("Reminders", "reminder", "reminders"),
+    "library": ("Library", "item", "items"),
+    "search": ("Search", "match", "matches"),
+}
+
+
+def _count_lookup_results(tool_results: list[dict[str, Any]]) -> int:
+    seen_ptrs: set[str] = set()
+    unnamed = 0
+    for entry in tool_results:
+        if entry.get("tool") not in _LOOKUP_TOOLS:
+            continue
+        out = entry.get("output") or {}
+        if not out.get("ok"):
+            continue
+        res = out.get("result")
+        if isinstance(res, list):
+            for item in res:
+                if isinstance(item, dict) and isinstance(item.get("pointer"), str):
+                    seen_ptrs.add(item["pointer"])
+                else:
+                    unnamed += 1
+        elif isinstance(res, dict):
+            if isinstance(res.get("pointer"), str):
+                seen_ptrs.add(res["pointer"])
+            else:
+                unnamed += 1
+    return len(seen_ptrs) + unnamed
+
+
+def _format_single_lookup_summary(domain: str, count: int) -> str:
+    _, singular, plural = _DOMAIN_LABELS.get(domain, ("Results", "item", "items"))
+    if count == 0:
+        return f"No {plural}."
+    return f"{count} {singular if count == 1 else plural}."
+
+
+def _format_compact_domain_count(domain: str, count: int) -> str:
+    label, _, _ = _DOMAIN_LABELS.get(domain, ("Results", "item", "items"))
+    return f"{label}: none" if count == 0 else f"{label}: {count}"
 
 
 def _summarize_tool_results(turn_tool_results: list[dict[str, Any]]) -> str:

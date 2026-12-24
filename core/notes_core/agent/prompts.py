@@ -16,6 +16,12 @@ PLANNED_TASK_INSTRUCTION_DESCRIPTION = (
     "no 'Z'), shelf slug, or exact pointer from context when known."
 )
 
+PLANNED_TASK_INTENT_DESCRIPTION = (
+    "Optional task kind: 'lookup' for pure list/find/check tasks whose cards show the "
+    "answer (skips redundant prose reply), 'mutate' for create/update/link/complete/dismiss/"
+    "delete, or 'answer' for math or questions needing explanation."
+)
+
 PLAN_MODE_DESCRIPTION = (
     "Default to 'delegate'. Use 'delegate' for any request to view, check, search, compute, "
     "create, update, link, or delete data. Use 'reply' ONLY when no task applies (greetings, "
@@ -93,6 +99,9 @@ def build_planner_prompt(shelves: list[str], time_ctx: str) -> str:
         "- Preserve relative durations for relative reminders (e.g., 'in 10 minutes').\n"
         "- Keep the plan minimal (prefer one task). Order dependencies first when a later step "
         "needs a pointer produced by an earlier step.\n"
+        "- Set `intent: \"lookup\"` on pure read/list/check tasks so cards render directly "
+        "without redundant prose replies. Use date ranges (e.g. today through tomorrow) inside "
+        "one task rather than splitting into separate per-day tasks.\n"
         "- When creating a reminder that refers to an existing item (to-do, event, page, or "
         "book), include its known pointer from context in the reminder instruction—or schedule "
         "a lookup subtask first (`todo`, `calendar`, `library`, or `search`) if not in "
@@ -131,6 +140,7 @@ def build_subagent_prompt(
             "- For relative reminders ('in 10 minutes', 'in 1 hour'), pass delay_minutes "
             "instead of trigger_at.\n"
             "- For wall-clock times, pass local ISO time WITHOUT 'Z' (or with offset).\n"
+            "- Pass start_date/end_date (YYYY-MM-DD) for multi-day ranges in one call.\n"
             "- To check if a reminder is linked to an item, pass target=<pointer> to "
             "list_reminders (never guess links from title similarity). Archived "
             "(completed/dismissed) reminders are strictly hidden.\n"
@@ -139,7 +149,8 @@ def build_subagent_prompt(
         )
     elif domain == "todo":
         extra = (
-            "- Use list_todos for lookups, create_todo/update_todo/complete_todo for changes.\n"
+            "- Use list_todos for lookups (pass due_start/due_end YYYY-MM-DD for date-scoped "
+            "questions), create_todo/update_todo/complete_todo for changes.\n"
             "- Only open to-dos are visible (done/cancelled to-dos are archived).\n"
         )
     elif domain == "search":
@@ -159,8 +170,8 @@ def build_subagent_prompt(
         "Rules:\n"
         "- Execute ONLY the given instruction; once it succeeds, STOP calling tools and reply "
         "with one brief plain sentence (<=12 words, no markdown/JSON).\n"
-        "- Copy exact local times returned by tools; never invent durations or end times.\n"
-        "- Never repeat full note bodies/commands in the reply (cards render them)."
+        "- Never repeat titles, dates, times, pointers, or full note bodies/commands already "
+        "rendered on cards."
     )
 
 

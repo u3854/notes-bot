@@ -13,6 +13,7 @@ from notes_core.agent.prompts import (
     PLAN_TASKS_DESCRIPTION,
     PLANNED_TASK_DOMAIN_DESCRIPTION,
     PLANNED_TASK_INSTRUCTION_DESCRIPTION,
+    PLANNED_TASK_INTENT_DESCRIPTION,
     build_planner_prompt,
     build_subagent_prompt,
 )
@@ -31,6 +32,7 @@ __all__ = [
 ]
 
 TaskDomain = Literal["library", "calendar", "todo", "reminder", "search", "math"]
+TaskIntent = Literal["lookup", "mutate", "answer"]
 PlanMode = Literal["delegate", "reply"]
 
 DOMAIN_TOOL_NAMES: dict[TaskDomain, tuple[str, ...]] = {
@@ -90,6 +92,10 @@ class PlannedTask(BaseModel):
         min_length=1,
         max_length=400,
         description=PLANNED_TASK_INSTRUCTION_DESCRIPTION,
+    )
+    intent: TaskIntent | None = Field(
+        default=None,
+        description=PLANNED_TASK_INTENT_DESCRIPTION,
     )
 
 
