@@ -97,3 +97,81 @@ def test_fts_only_fallback_when_embeddings_disabled(tmp_path):
     assert hits[0].pointer == p.pointer
     assert hits[0].matched_by == ["keyword"]
     db.close()
+
+
+def test_updates_recalculate_embeddings_for_atomic_items(tmp_path):
+    class SpyEmbeddingProvider(FakeEmbeddingProvider):
+        def __init__(self) -> None:
+            self.calls: list[list[str]] = []
+
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            self.calls.append(list(texts))
+            return super().embed(texts)
+
+    from fastapi.testclient import TestClient
+
+    from notes_core.api import create_app
+    from notes_core.config import AppConfig
+
+    spy = SpyEmbeddingProvider()
+    cfg = AppConfig(db_path=tmp_path / "embed_update.db", scheduler_enabled=False)
+    app = create_app(cfg, embedding_provider=spy)
+
+    with TestClient(app) as client:
+        client.post("/api/v1/library/shelves", json={"name": "Work"})
+        page_ptr = client.post(
+            "/api/v1/library/pages",
+            json={"shelf": "work", "title": "Old Note", "body": "invoice summary"},
+        ).json()["pointer"]
+        ev_ptr = client.post(
+            "/api/v1/calendar/events",
+            json={
+                "title": "Budget Sync",
+                "start_at": "2026-12-25T10:00:00Z",
+                "end_at": "2026-12-25T11:00:00Z",
+            },
+        ).json()["pointer"]
+        td_ptr = client.post(
+            "/api/v1/todos", json={"title": "File tax return", "notes": "receipt"}
+        ).json()["pointer"]
+        rem_ptr = client.post(
+            "/api/v1/reminders",
+            json={"message": "Pay invoice", "trigger_at": "2026-12-26T09:00:00Z"},
+        ).json()["pointer"]
+
+        spy.calls.clear()
+
+        r_page = client.patch(
+            f"/api/v1/library/pages/{page_ptr}",
+            json={"title": "Audio Note", "body": "ffmpeg cover art"},
+        )
+        assert r_page.status_code == 200
+        assert len(spy.calls) == 1 and "ffmpeg cover art" in spy.calls[-1][0]
+
+        r_ev = client.patch(
+            f"/api/v1/calendar/events/{ev_ptr}",
+            json={"title": "Dentist Visit", "description": "tooth checkup", "clear_end_at": True},
+        )
+        assert r_ev.status_code == 200
+        assert r_ev.json()["end_at"] is None
+        assert len(spy.calls) == 2 and "Dentist Visit" in spy.calls[-1][0]
+
+        r_td = client.patch(
+            f"/api/v1/todos/{td_ptr}",
+            json={"title": "Book dentist", "notes": "annual checkup"},
+        )
+        assert r_td.status_code == 200
+        assert len(spy.calls) == 3 and "Book dentist" in spy.calls[-1][0]
+
+        r_rem = client.patch(
+            f"/api/v1/reminders/{rem_ptr}",
+            json={"message": "Replace mp3 artwork"},
+        )
+        assert r_rem.status_code == 200
+        assert len(spy.calls) == 4 and "Replace mp3 artwork" in spy.calls[-1][0]
+
+        # Semantic search now finds the updated page via "song" (media axis)
+        hits = client.post("/api/v1/search", json={"query": "song", "entity_types": ["page"]})
+        assert hits.status_code == 200
+        assert [h["pointer"] for h in hits.json()] == [r_page.json()["pointer"]]
+

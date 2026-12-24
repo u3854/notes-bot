@@ -34,7 +34,15 @@ def test_domain_tools_and_search_clause():
     planner_prompt = build_planner_prompt(["shelf:work"], "Now: 2026-12-23 21:00 +05:30")
     assert "ONLY use when the category of info requested is NOT clear" in planner_prompt
     assert "NEVER use search when the user clearly asked about" in planner_prompt
+    assert 'Default to `mode: "delegate"`' in planner_prompt
+    assert "stale" in planner_prompt.lower()
+    from notes_core.agent import prompts as agent_prompts
+
+    assert callable(agent_prompts.build_planner_prompt)
+    assert callable(agent_prompts.build_subagent_prompt)
+    assert callable(agent_prompts.build_upsert_system_prompt)
     schema = ExecutionPlan.model_json_schema()
+    assert schema["properties"]["mode"]["description"] == agent_prompts.PLAN_MODE_DESCRIPTION
     assert {"mode", "tasks"}.issubset(set(schema.get("required", [])))
     assert schema["properties"]["mode"]["enum"] == ["delegate", "reply"]
     reply_variants = schema["properties"]["reply"].get("anyOf", [])

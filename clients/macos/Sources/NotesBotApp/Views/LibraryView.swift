@@ -190,6 +190,33 @@ struct LibraryView: View {
         .sheet(isPresented: $showNewBookSheet) {
             NewBookSheet(defaultShelf: selectedShelfSlug ?? appState.shelves.first?.slug ?? "")
         }
+        .onAppear { applyPendingSelection() }
+        .onChange(of: appState.pendingSelectedPointer) { _, _ in applyPendingSelection() }
+    }
+
+    private func applyPendingSelection() {
+        guard let raw = appState.pendingSelectedPointer else { return }
+        let target = appState.canonicalPointer(for: raw)
+        if target.hasPrefix("page:"), let page = appState.livePage(for: target) {
+            if let slug = selectedShelfSlug, slug != page.shelfSlug {
+                selectedShelfSlug = nil
+            }
+            selectedBookId = nil
+            selectedPageId = page.id
+            appState.pendingSelectedPointer = nil
+        } else if target.hasPrefix("book:"),
+                  let book = appState.books.first(where: { $0.pointer == target }) {
+            if let slug = selectedShelfSlug, slug != book.shelfSlug {
+                selectedShelfSlug = nil
+            }
+            selectedPageId = nil
+            selectedBookId = book.id
+            appState.pendingSelectedPointer = nil
+        } else if target.hasPrefix("shelf:"),
+                  let shelf = appState.shelves.first(where: { $0.pointer == target }) {
+            selectedShelfSlug = shelf.slug
+            appState.pendingSelectedPointer = nil
+        }
     }
 
     private func deleteShelf(_ shelf: ShelfRecord) async {
@@ -209,6 +236,7 @@ private struct PageDetailEditor: View {
     let onDeleted: () -> Void
 
     @State private var title = ""
+    @State private var shelfSlug = ""
     @State private var bodyText = ""
     @State private var tagsText = ""
     @State private var showDeleteConfirm = false
@@ -224,6 +252,12 @@ private struct PageDetailEditor: View {
                     .buttonStyle(.bordered)
                 Button("Save") { Task { await save() } }
                     .buttonStyle(.borderedProminent)
+            }
+
+            Picker("Shelf", selection: $shelfSlug) {
+                ForEach(appState.shelves) { s in
+                    Text(s.name).tag(s.slug)
+                }
             }
 
             TextField("Title", text: $title)
@@ -247,6 +281,7 @@ private struct PageDetailEditor: View {
         .padding(16)
         .onAppear { sync() }
         .onChange(of: page.id) { _, _ in sync() }
+        .onChange(of: page.version) { _, _ in sync() }
         .confirmationDialog("Delete '\(page.title)'?", isPresented: $showDeleteConfirm) {
             Button("Delete Page", role: .destructive) {
                 Task {
@@ -265,6 +300,7 @@ private struct PageDetailEditor: View {
 
     private func sync() {
         title = page.title
+        shelfSlug = page.shelfSlug
         bodyText = page.body
         tagsText = page.tags.joined(separator: ", ")
     }
@@ -275,12 +311,14 @@ private struct PageDetailEditor: View {
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
         do {
-            _ = try await appState.client.updatePage(
+            let updated = try await appState.client.updatePage(
                 pointer: page.pointer,
                 title: title,
                 body: bodyText,
-                tags: tags
+                tags: tags,
+                shelf: shelfSlug
             )
+            appState.recordPointerAlias(from: page.pointer, to: updated.pointer)
             appState.statusBanner = "Page saved."
             await appState.refreshDataOnly()
         } catch {

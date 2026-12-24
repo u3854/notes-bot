@@ -111,6 +111,20 @@ def test_reminder_delay_minutes_and_naive_local_timestamp_conversion(tmp_path):
     all_math = disp.dispatch("search_all", {"query": "math"})
     assert all_math["ok"] is True
     assert all(not item["pointer"].startswith("shelf:") for item in all_math["result"])
+
+    # Naive local due_at on create_todo and update_todo converts from default_timezone to UTC
+    created_td = disp.dispatch(
+        "create_todo",
+        {"title": "Complete assignment x", "due_at": "2026-12-25T19:30:00"},
+    )
+    assert created_td["ok"] is True
+    assert created_td["result"]["due_at"] == "2026-12-25T14:00:00Z"
+    updated_td = disp.dispatch(
+        "update_todo",
+        {"pointer": created_td["result"]["pointer"], "due_at": "2026-12-26T09:00:00"},
+    )
+    assert updated_td["ok"] is True
+    assert updated_td["result"]["due_at"] == "2026-12-26T03:30:00Z"
     db.close()
 
 

@@ -66,10 +66,20 @@ def test_full_api_lifecycle(tmp_path):
         # Calendar Event & To-do & Reminder
         ev = client.post(
             "/api/v1/calendar/events",
-            json={"title": "Demo Review", "start_at": "2026-12-25T14:00:00Z"},
+            json={
+                "title": "Demo Review",
+                "start_at": "2026-12-25T14:00:00Z",
+                "end_at": "2026-12-25T15:00:00Z",
+            },
         )
         assert ev.status_code == 201
         ev_ptr = ev.json()["pointer"]
+        ev_cleared = client.patch(
+            f"/api/v1/calendar/events/{ev_ptr}",
+            json={"clear_end_at": True},
+        )
+        assert ev_cleared.status_code == 200
+        assert ev_cleared.json()["end_at"] is None
 
         td = client.post("/api/v1/todos", json={"title": "Prepare slides", "shelf": "work"})
         assert td.status_code == 201

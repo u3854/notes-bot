@@ -10,6 +10,14 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
+from notes_core.agent.prompts import (
+    UPSERT_ACTION_DESCRIPTION,
+    UPSERT_MERGED_BODY_DESCRIPTION,
+    UPSERT_MERGED_TITLE_DESCRIPTION,
+    UPSERT_REASON_DESCRIPTION,
+    UPSERT_TARGET_POINTER_DESCRIPTION,
+    build_upsert_system_prompt,
+)
 from notes_core.agent.providers import LLMProvider
 from notes_core.retrieval.search import token_jaccard_similarity
 from notes_core.service import NotesService
@@ -22,53 +30,23 @@ UpsertAction = Literal["create_new", "update_existing", "ask_user", "noop"]
 class UpsertDecision(BaseModel):
     """Compact JSON schema emitted by the UpsertAgent sub-agent."""
 
-    action: UpsertAction = Field(
-        description=(
-            "create_new (distinct item), update_existing (same item to update/merge), "
-            "ask_user (ambiguous overlap — user must decide), or noop (already covered)."
-        )
-    )
+    action: UpsertAction = Field(description=UPSERT_ACTION_DESCRIPTION)
     target_pointer: str | None = Field(
         default=None,
-        description="Pointer from related_items when action is update_existing, ask_user, or noop.",
+        description=UPSERT_TARGET_POINTER_DESCRIPTION,
     )
     merged_title: str | None = Field(
         default=None,
-        description="Optional updated title when action='update_existing'.",
+        description=UPSERT_MERGED_TITLE_DESCRIPTION,
     )
     merged_body: str | None = Field(
         default=None,
-        description="Optional updated/merged content when action='update_existing'.",
+        description=UPSERT_MERGED_BODY_DESCRIPTION,
     )
     reason: str = Field(
         default="",
         max_length=120,
-        description="Ultra-brief explanation (≤12 words).",
-    )
-
-
-def _upsert_system_prompt(auto_update: bool) -> str:
-    policy = (
-        "Autonomous mode: you may choose update_existing when clearly the same note/book."
-        if auto_update
-        else "Conservative mode: prefer ask_user when overlap exists; never silently overwrite."
-    )
-    return (
-        "You are UpsertAgent, a focused sub-agent deciding how to persist ONE candidate item "
-        "given closely related existing items on the same shelf.\n"
-        f"{policy}\n"
-        "Library rules:\n"
-        "- Same-topic pages are allowed on different shelves (related_items are already "
-        "scoped to the target shelf).\n"
-        "- Within one shelf, keep ONE canonical page per topic; Books are pointer lists, "
-        "so reuse page pointers across books instead of duplicating pages.\n"
-        "Decision rules:\n"
-        "- Only reference a target_pointer that appears verbatim in related_items.\n"
-        "- Choose create_new if the candidate is genuinely distinct from related_items.\n"
-        "- Choose noop if related_items already completely covers the candidate.\n"
-        "- Choose update_existing only if it clearly updates/replaces the same topic/note.\n"
-        "- Choose ask_user whenever there is partial overlap or doubt.\n"
-        "Respond strictly with JSON matching the schema."
+        description=UPSERT_REASON_DESCRIPTION,
     )
 
 
@@ -617,7 +595,7 @@ class UpsertAgent:
     ) -> tuple[UpsertDecision, int | None, int | None]:
         provider = self._provider_getter()
         messages = [
-            {"role": "system", "content": _upsert_system_prompt(auto_update)},
+            {"role": "system", "content": build_upsert_system_prompt(auto_update)},
             {
                 "role": "user",
                 "content": json.dumps(

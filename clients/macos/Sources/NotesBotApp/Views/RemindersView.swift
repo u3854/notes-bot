@@ -3,6 +3,7 @@ import SwiftUI
 struct RemindersView: View {
     @Environment(AppState.self) private var appState
     @State private var showNewReminderSheet = false
+    @State private var editingReminder: ReminderRecord?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -82,6 +83,13 @@ struct RemindersView: View {
                                 }
                                 .controlSize(.small)
                             }
+                            Button {
+                                editingReminder = rem
+                            } label: {
+                                Image(systemName: "pencil")
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Edit reminder")
                             Button(role: .destructive) {
                                 Task {
                                     do {
@@ -97,12 +105,20 @@ struct RemindersView: View {
                             .buttonStyle(.borderless)
                         }
                         .padding(.vertical, 4)
+                        .contextMenu {
+                            Button("Edit Reminder…") {
+                                editingReminder = rem
+                            }
+                        }
                     }
                 }
             }
         }
         .sheet(isPresented: $showNewReminderSheet) {
             NewReminderSheet()
+        }
+        .sheet(item: $editingReminder) { rem in
+            EditReminderSheet(reminder: rem)
         }
     }
 

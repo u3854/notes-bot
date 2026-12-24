@@ -89,6 +89,7 @@ class EventUpdateRequest(BaseModel):
     description: str | None = None
     start_at: str | None = None
     end_at: str | None = None
+    clear_end_at: bool = False
     timezone: str | None = None
     recurrence: RecurrenceRule | None = None
     clear_recurrence: bool = False
@@ -479,6 +480,7 @@ def create_app(
                 description=body.description,
                 start_at=body.start_at,
                 end_at=body.end_at,
+                clear_end_at=body.clear_end_at,
                 timezone=body.timezone,
                 recurrence=body.recurrence,
                 clear_recurrence=body.clear_recurrence,

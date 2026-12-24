@@ -645,6 +645,7 @@ class ToolDispatcher:
         return occ.model_dump()
 
     def _tool_create_todo(self, args: dict[str, Any]) -> dict[str, Any]:
+        tz_name = self.service.get_settings().default_timezone
         existing = self.service.todos.find_exact_open_todo(args["title"], shelf=args.get("shelf"))
         if existing is not None:
             return {
@@ -654,22 +655,29 @@ class ToolDispatcher:
                     "result": existing.model_dump(),
                 }
             }
+        due_iso = (
+            normalize_tool_timestamp(args["due_at"], tz_name) if args.get("due_at") else None
+        )
         todo = self.service.create_todo(
             title=args["title"],
             notes=args.get("notes", ""),
-            due_at=args.get("due_at"),
+            due_at=due_iso,
             shelf=args.get("shelf"),
             tags=args.get("tags"),
         )
         return todo.model_dump()
 
     def _tool_update_todo(self, args: dict[str, Any]) -> dict[str, Any]:
+        tz_name = self.service.get_settings().default_timezone
+        due_iso = (
+            normalize_tool_timestamp(args["due_at"], tz_name) if args.get("due_at") else None
+        )
         todo = self.service.update_todo(
             args["pointer"],
             title=args.get("title"),
             notes=args.get("notes"),
             status=args.get("status"),
-            due_at=args.get("due_at"),
+            due_at=due_iso,
             shelf=args.get("shelf"),
             tags=args.get("tags"),
         )

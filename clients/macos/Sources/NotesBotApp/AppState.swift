@@ -60,6 +60,8 @@ final class AppState {
 
     var commandHistory: [TurnHistoryEntry] = []
     var activePromptFromTurn: AgentPrompt?
+    var pointerAliases: [String: String] = [:]
+    var pendingSelectedPointer: String?
 
     let processManager = CoreProcessManager()
     private(set) var client: CoreClient
@@ -332,16 +334,53 @@ final class AppState {
         }
     }
 
-    // MARK: - Navigation helper
+    // MARK: - Pointer Aliases, Live Lookups & Navigation
+
+    func recordPointerAlias(from oldPointer: String, to newPointer: String) {
+        guard !oldPointer.isEmpty, !newPointer.isEmpty, oldPointer != newPointer else { return }
+        pointerAliases[oldPointer] = newPointer
+    }
+
+    func canonicalPointer(for pointer: String) -> String {
+        var current = pointer
+        var visited: Set<String> = []
+        while let next = pointerAliases[current], !visited.contains(current) {
+            visited.insert(current)
+            current = next
+        }
+        return current
+    }
+
+    func livePage(for pointer: String) -> PageRecord? {
+        let resolved = canonicalPointer(for: pointer)
+        return pages.first(where: { $0.pointer == resolved })
+    }
+
+    func liveEvent(for pointer: String) -> EventRecord? {
+        let resolved = canonicalPointer(for: pointer)
+        return events.first(where: { $0.pointer == resolved })
+    }
+
+    func liveTodo(for pointer: String) -> TodoRecord? {
+        let resolved = canonicalPointer(for: pointer)
+        return todos.first(where: { $0.pointer == resolved })
+    }
+
+    func liveReminder(for pointer: String) -> ReminderRecord? {
+        let resolved = canonicalPointer(for: pointer)
+        return reminders.first(where: { $0.pointer == resolved })
+    }
 
     func jump(toPointer pointer: String) {
-        if pointer.hasPrefix("page:") || pointer.hasPrefix("book:") || pointer.hasPrefix("shelf:") {
+        let target = canonicalPointer(for: pointer)
+        pendingSelectedPointer = target
+        if target.hasPrefix("page:") || target.hasPrefix("book:") || target.hasPrefix("shelf:") {
             selectedSection = .library
-        } else if pointer.hasPrefix("event:") {
+        } else if target.hasPrefix("event:") {
             selectedSection = .calendar
-        } else if pointer.hasPrefix("todo:") {
+        } else if target.hasPrefix("todo:") {
             selectedSection = .todos
-        } else if pointer.hasPrefix("rem:") {
+        } else if target.hasPrefix("rem:") {
             selectedSection = .reminders
         }
     }

@@ -145,6 +145,7 @@ class CalendarRepository:
         description: str | None = None,
         start_at: str | None = None,
         end_at: str | None = None,
+        clear_end_at: bool = False,
         timezone: str | None = None,
         recurrence: RecurrenceRule | None = None,
         clear_recurrence: bool = False,
@@ -163,7 +164,11 @@ class CalendarRepository:
                 raise LibraryError("Event title cannot be empty.")
             new_desc = description.strip() if description is not None else current.description
             new_start = format_iso_utc(parse_iso_utc(start_at)) if start_at else current.start_at
-            new_end = format_iso_utc(parse_iso_utc(end_at)) if end_at else current.end_at
+            new_end = (
+                None
+                if clear_end_at
+                else (format_iso_utc(parse_iso_utc(end_at)) if end_at else current.end_at)
+            )
             new_tz = timezone or current.timezone
             new_recurrence = (
                 None

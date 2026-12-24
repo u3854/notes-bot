@@ -5,6 +5,7 @@ struct TodosView: View {
     @State private var filterStatus = "open"
     @State private var quickTitle = ""
     @State private var quickShelf = ""
+    @State private var editingTodo: TodoRecord?
 
     private var filteredTodos: [TodoRecord] {
         if filterStatus == "all" { return appState.todos }
@@ -101,6 +102,13 @@ struct TodosView: View {
                                 }
                             }
                             Spacer()
+                            Button {
+                                editingTodo = todo
+                            } label: {
+                                Image(systemName: "pencil")
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Edit to-do")
                             Button(role: .destructive) {
                                 Task {
                                     do {
@@ -116,9 +124,17 @@ struct TodosView: View {
                             .buttonStyle(.borderless)
                         }
                         .padding(.vertical, 4)
+                        .contextMenu {
+                            Button("Edit To-do…") {
+                                editingTodo = todo
+                            }
+                        }
                     }
                 }
             }
+        }
+        .sheet(item: $editingTodo) { todo in
+            EditTodoSheet(todo: todo)
         }
     }
 

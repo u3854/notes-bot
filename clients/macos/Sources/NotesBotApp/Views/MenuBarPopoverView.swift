@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct MenuBarPopoverView: View {
@@ -82,9 +83,9 @@ struct MenuBarPopoverView: View {
                 }
             }
 
-            // Clean human-readable reply summary (never raw JSON)
+            // Clean human-readable reply summary with compact mini cards
             if let reply = lastReply {
-                TrayReplySummary(reply: reply)
+                TrayReplySummary(reply: reply, onOpenMain: onOpenMain)
             }
 
             Divider()
@@ -169,17 +170,18 @@ struct MenuBarPopoverView: View {
 
 private struct TrayReplySummary: View {
     let reply: AgentResponse
+    let onOpenMain: () -> Void
 
     private var cleanStatus: String {
         let raw = reply.response.trimmingCharacters(in: .whitespacesAndNewlines)
         if raw.hasPrefix("{") || raw.contains("\"prompt\"") || raw.contains("\"output\"") {
-            return reply.output.isEmpty ? "Done." : "Done"
+            return reply.output.isEmpty ? "Done." : ""
         }
         return raw
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             if !cleanStatus.isEmpty {
                 Text(cleanStatus)
                     .font(.caption.weight(.semibold))
@@ -187,38 +189,220 @@ private struct TrayReplySummary: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
             }
-            ForEach(reply.output.prefix(2)) { item in
-                HStack(spacing: 8) {
-                    Text(item.title)
-                        .font(.callout.weight(.medium))
-                        .lineLimit(1)
-                    Spacer()
-                    if item.kind == "reminder_card" {
-                        Text(DateFormatters.formatDisplay(item.meta["trigger_at"]?.stringValue ?? item.body))
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    } else if item.kind == "event_card",
-                              let start = item.meta["start_at"]?.stringValue {
-                        Text(
-                            DateFormatters.formatEventRange(
-                                startRaw: start,
-                                endRaw: item.meta["end_at"]?.stringValue
-                            )
-                        )
-                            .font(.caption)
-                            .foregroundStyle(.teal)
-                            .multilineTextAlignment(.trailing)
-                    } else if item.kind == "calculation_result" {
-                        Text(item.body)
-                            .font(.callout.weight(.semibold))
+            if !reply.output.isEmpty {
+                ScrollView {
+                    VStack(spacing: 6) {
+                        ForEach(reply.output.prefix(3)) { item in
+                            TrayMiniCard(item: item, onOpenMain: onOpenMain)
+                        }
                     }
                 }
+                .frame(maxHeight: reply.output.count > 1 ? 210 : .infinity)
+                .fixedSize(horizontal: false, vertical: reply.output.count == 1)
             }
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.secondary.opacity(0.09))
+        .background(Color.secondary.opacity(0.08))
         .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+private struct TrayMiniCard: View {
+    @Environment(AppState.self) private var appState
+    let item: OutputItem
+    let onOpenMain: () -> Void
+    @State private var editingItem: EditableItem?
+
+    private var iconAndColor: (String, Color) {
+        switch item.kind {
+        case "page_card": return ("doc.text", .blue)
+        case "book_card": return ("book.closed", .indigo)
+        case "event_card": return ("calendar", .teal)
+        case "todo_card": return ("checkmark.square", .green)
+        case "reminder_card": return ("bell", .orange)
+        case "calculation_result": return ("function", .purple)
+        case "command_snippet": return ("chevron.left.forwardslash.chevron.right", .mint)
+        default: return ("square.grid.2x2", .secondary)
+        }
+    }
+
+    private var isCodeLike: Bool {
+        item.kind == "page_card" || item.kind == "command_snippet"
+    }
+
+    private var liveEditable: EditableItem? {
+        guard let ptr = item.pointer else { return nil }
+        switch item.kind {
+        case "page_card":
+            return appState.livePage(for: ptr).map(EditableItem.page)
+        case "event_card":
+            return appState.liveEvent(for: ptr).map(EditableItem.event)
+        case "todo_card":
+            return appState.liveTodo(for: ptr).map(EditableItem.todo)
+        case "reminder_card":
+            return appState.liveReminder(for: ptr).map(EditableItem.reminder)
+        default:
+            return nil
+        }
+    }
+
+    private var displayPointer: String? {
+        switch liveEditable {
+        case .page(let p): return p.pointer
+        case .event(let e): return e.pointer
+        case .todo(let t): return t.pointer
+        case .reminder(let r): return r.pointer
+        case nil: return item.pointer
+        }
+    }
+
+    private var displayTitle: String {
+        switch liveEditable {
+        case .page(let p): return p.title
+        case .event(let e): return e.title
+        case .todo(let t): return t.title
+        case .reminder(let r): return r.message
+        case nil: return item.title
+        }
+    }
+
+    private var displayBody: String {
+        switch liveEditable {
+        case .page(let p): return p.body
+        case .event(let e): return e.description
+        case .todo(let t): return t.notes
+        case .reminder(let r): return r.triggerAt
+        case nil: return item.body
+        }
+    }
+
+    private var subtitleText: String? {
+        if item.kind == "reminder_card" {
+            let raw: String
+            if case .reminder(let r) = liveEditable {
+                raw = r.triggerAt
+            } else {
+                raw = item.meta["trigger_at"]?.stringValue ?? item.body
+            }
+            return DateFormatters.formatDisplayWithRelative(raw)
+        }
+        if item.kind == "event_card" {
+            if case .event(let e) = liveEditable {
+                return DateFormatters.formatEventRange(startRaw: e.startAt, endRaw: e.endAt)
+            }
+            if let start = item.meta["start_at"]?.stringValue {
+                return DateFormatters.formatEventRange(
+                    startRaw: start,
+                    endRaw: item.meta["end_at"]?.stringValue
+                )
+            }
+        }
+        if item.kind == "todo_card" {
+            if case .todo(let t) = liveEditable {
+                return t.dueAt.map { "Due \(DateFormatters.formatDisplayWithRelative($0))" }
+            }
+            if let due = item.meta["due_at"]?.stringValue {
+                return "Due \(DateFormatters.formatDisplayWithRelative(due))"
+            }
+        }
+        return nil
+    }
+
+    var body: some View {
+        let (icon, color) = iconAndColor
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(color)
+                Text(displayTitle)
+                    .font(.callout.weight(.semibold))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if item.meta["already_existed"]?.boolValue == true {
+                    Text("Existing")
+                        .font(.caption2)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.secondary.opacity(0.15))
+                        .clipShape(Capsule())
+                }
+                if let editable = liveEditable {
+                    Button {
+                        editingItem = editable
+                    } label: {
+                        Image(systemName: "pencil")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Edit")
+                }
+                if isCodeLike && !displayBody.isEmpty {
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(displayBody, forType: .string)
+                        appState.statusBanner = "Copied."
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Copy content")
+                }
+            }
+
+            if let subtitle = subtitleText {
+                Label(subtitle, systemImage: "clock")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            if item.kind == "calculation_result" && !displayBody.isEmpty {
+                Text(displayBody)
+                    .font(.headline)
+                    .textSelection(.enabled)
+            } else if isCodeLike && !displayBody.isEmpty {
+                Text(displayBody)
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+                    .lineLimit(2)
+                    .padding(6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(nsColor: .textBackgroundColor))
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+            } else if item.kind != "reminder_card" && !displayBody.isEmpty {
+                Text(displayBody)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            if let ptr = displayPointer {
+                Button {
+                    appState.jump(toPointer: ptr)
+                    onOpenMain()
+                } label: {
+                    Text(ptr)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary.opacity(0.85))
+                        .lineLimit(1)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .controlBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(color.opacity(0.28), lineWidth: 1)
+        )
+        .sheet(item: $editingItem) { target in
+            EditableItemSheet(item: target)
+        }
     }
 }
 

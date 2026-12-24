@@ -369,6 +369,47 @@ final class CoreClient: Sendable {
         )
     }
 
+    func updateEvent(
+        pointer: String,
+        title: String? = nil,
+        description: String? = nil,
+        startAt: String? = nil,
+        endAt: String? = nil,
+        clearEndAt: Bool = false,
+        recurrence: RecurrenceRule? = nil,
+        clearRecurrence: Bool = false,
+        tags: [String]? = nil,
+        shelf: String? = nil
+    ) async throws -> EventRecord {
+        struct Body: Encodable {
+            let title: String?
+            let description: String?
+            let start_at: String?
+            let end_at: String?
+            let clear_end_at: Bool
+            let recurrence: RecurrenceRule?
+            let clear_recurrence: Bool
+            let tags: [String]?
+            let shelf: String?
+        }
+        let body = Body(
+            title: title,
+            description: description,
+            start_at: startAt,
+            end_at: endAt,
+            clear_end_at: clearEndAt,
+            recurrence: recurrence,
+            clear_recurrence: clearRecurrence,
+            tags: tags,
+            shelf: shelf
+        )
+        return try await request(
+            method: "PATCH",
+            path: "/api/v1/calendar/events/\(pointer)",
+            body: try encodeJSON(body)
+        )
+    }
+
     func listOccurrences(eventPointer: String) async throws -> [EventOccurrenceRecord] {
         try await request(
             method: "GET",
@@ -424,12 +465,33 @@ final class CoreClient: Sendable {
         )
     }
 
-    func updateTodoStatus(pointer: String, status: String) async throws -> TodoRecord {
-        try await request(
+    func updateTodo(
+        pointer: String,
+        title: String? = nil,
+        notes: String? = nil,
+        status: String? = nil,
+        dueAt: String? = nil,
+        clearDueAt: Bool = false,
+        shelf: String? = nil,
+        tags: [String]? = nil
+    ) async throws -> TodoRecord {
+        var payload: [String: JSONValue] = [:]
+        if let title { payload["title"] = .string(title) }
+        if let notes { payload["notes"] = .string(notes) }
+        if let status { payload["status"] = .string(status) }
+        if let dueAt { payload["due_at"] = .string(dueAt) }
+        if clearDueAt { payload["clear_due_at"] = .bool(true) }
+        if let shelf { payload["shelf"] = .string(shelf) }
+        if let tags { payload["tags"] = .array(tags.map { .string($0) }) }
+        return try await request(
             method: "PATCH",
             path: "/api/v1/todos/\(pointer)",
-            body: try encodeJSON(["status": status])
+            body: try encodeJSON(payload)
         )
+    }
+
+    func updateTodoStatus(pointer: String, status: String) async throws -> TodoRecord {
+        try await updateTodo(pointer: pointer, status: status)
     }
 
     func deleteTodo(pointer: String) async throws {
@@ -468,12 +530,40 @@ final class CoreClient: Sendable {
         )
     }
 
-    func updateReminderStatus(pointer: String, status: String) async throws -> ReminderRecord {
-        try await request(
+    func updateReminder(
+        pointer: String,
+        message: String? = nil,
+        triggerAt: String? = nil,
+        recurrence: RecurrenceRule? = nil,
+        clearRecurrence: Bool = false,
+        status: String? = nil,
+        targets: [String]? = nil
+    ) async throws -> ReminderRecord {
+        struct Body: Encodable {
+            let message: String?
+            let trigger_at: String?
+            let recurrence: RecurrenceRule?
+            let clear_recurrence: Bool
+            let status: String?
+            let targets: [String]?
+        }
+        let body = Body(
+            message: message,
+            trigger_at: triggerAt,
+            recurrence: recurrence,
+            clear_recurrence: clearRecurrence,
+            status: status,
+            targets: targets
+        )
+        return try await request(
             method: "PATCH",
             path: "/api/v1/reminders/\(pointer)",
-            body: try encodeJSON(["status": status])
+            body: try encodeJSON(body)
         )
+    }
+
+    func updateReminderStatus(pointer: String, status: String) async throws -> ReminderRecord {
+        try await updateReminder(pointer: pointer, status: status)
     }
 
     func deleteReminder(pointer: String) async throws {

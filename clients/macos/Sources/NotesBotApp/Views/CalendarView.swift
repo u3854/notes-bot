@@ -3,6 +3,7 @@ import SwiftUI
 struct CalendarView: View {
     @Environment(AppState.self) private var appState
     @State private var showNewEventSheet = false
+    @State private var editingEvent: EventRecord?
     @State private var selectedEventId: String?
     @State private var occurrences: [EventOccurrenceRecord] = []
 
@@ -47,6 +48,11 @@ struct CalendarView: View {
                             .foregroundStyle(.secondary)
                     }
                     .tag(Optional(ev.id))
+                    .contextMenu {
+                        Button("Edit Event…") {
+                            editingEvent = ev
+                        }
+                    }
                 }
                 .onChange(of: selectedEventId) { _, newId in
                     if let ev = appState.events.first(where: { $0.id == newId }) {
@@ -61,6 +67,8 @@ struct CalendarView: View {
             Group {
                 if let ev = appState.events.first(where: { $0.id == selectedEventId }) {
                     EventDetailPane(event: ev, occurrences: occurrences) {
+                        editingEvent = ev
+                    } onRefreshOccurrences: {
                         Task { await loadOccurrences(for: ev.pointer) }
                     } onDeleted: {
                         selectedEventId = nil
@@ -79,6 +87,20 @@ struct CalendarView: View {
         .sheet(isPresented: $showNewEventSheet) {
             NewEventSheet()
         }
+        .sheet(item: $editingEvent) { ev in
+            EditEventSheet(event: ev)
+        }
+        .onAppear { applyPendingSelection() }
+        .onChange(of: appState.pendingSelectedPointer) { _, _ in applyPendingSelection() }
+    }
+
+    private func applyPendingSelection() {
+        guard let raw = appState.pendingSelectedPointer else { return }
+        let target = appState.canonicalPointer(for: raw)
+        if target.hasPrefix("event:"), let ev = appState.liveEvent(for: target) {
+            selectedEventId = ev.id
+            appState.pendingSelectedPointer = nil
+        }
     }
 
     private func loadOccurrences(for pointer: String) async {
@@ -94,6 +116,7 @@ private struct EventDetailPane: View {
     @Environment(AppState.self) private var appState
     let event: EventRecord
     let occurrences: [EventOccurrenceRecord]
+    let onEdit: () -> Void
     let onRefreshOccurrences: () -> Void
     let onDeleted: () -> Void
 
@@ -105,6 +128,12 @@ private struct EventDetailPane: View {
                     Text(event.pointer).font(.caption.monospaced()).foregroundStyle(.secondary)
                 }
                 Spacer()
+                Button {
+                    onEdit()
+                } label: {
+                    Label("Edit", systemImage: "pencil")
+                }
+                .buttonStyle(.bordered)
                 Button("Delete", role: .destructive) {
                     Task {
                         do {

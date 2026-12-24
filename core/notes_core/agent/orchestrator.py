@@ -15,11 +15,10 @@ from pydantic import ValidationError
 from notes_core.agent.planner import (
     ExecutionPlan,
     PlannedTask,
-    build_planner_prompt,
-    build_subagent_prompt,
     get_domain_tools,
     parse_execution_plan,
 )
+from notes_core.agent.prompts import build_planner_prompt, build_subagent_prompt
 from notes_core.agent.providers import LLMProvider, build_llm_provider
 from notes_core.agent.schemas import (
     AgentPrompt,
